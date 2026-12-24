@@ -21,6 +21,10 @@ with live auto-exits driven by IB Gateway OPRA bid ticks.
   hard-blocked in code. 1 contract per idea, no adds, max open cap,
   duplicate-contract and stale-signal guards (`guards.js`).
 - Entries: limit at signal ask + `SLIPPAGE` (default $0.03).
+- Entry hours: Mon-Fri from 09:30 ET until `ENTRY_CUTOFF_MINUTES`
+  (default 20) before the forced sale, so 15:30 ET with the default
+  15:50 force-exit. Later signals are skipped but still recorded for
+  research until 16:00 ET. Applies to live and shadow entries.
 - Exits (market sells, on live OPRA bid only — stale/delayed/bad
   data never triggers stop/trail): stop -25% from fill, trailing
   take-profit arms at +30% and exits on 15pp giveback from peak,
@@ -54,6 +58,7 @@ recorded evidence.
 npm install
 node test-exit.js   # unit tests, no deps beyond dev
 node test-live-gate.js   # live-entry gate, against a fake broker
+node test-entry-cutoff.js   # entry cutoff, broker and clock stubbed
 node executor.js    # shadow unless env enables live (see .env.example)
 node tune-exits.js /path/to/data --sequencing
 ```
