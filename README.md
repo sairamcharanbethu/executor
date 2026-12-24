@@ -39,10 +39,13 @@ recorded evidence.
 
 ```sh
 npm install
-npm test            # all tests; brokers are mocked, no install or keys needed
+node test-exit.js   # unit tests, no deps beyond dev
 node executor.js    # shadow unless env enables live (see .env.example)
 node tune-exits.js /path/to/data --sequencing
 ```
 
 Docker: `docker build -t signal-executor .` (see `Dockerfile`).
 Dashboard/health on `PORT` (default 8080): `/health`, `/status`.
+
+`npm test` runs every `test-*.js` file. The order flow tests use mocked
+brokers and need no install, keys or network.
