@@ -738,6 +738,55 @@ check('underlying report: coverage, triggered counts, delta vs baseline', () => 
   assert.strictEqual(row.deltaVsBaseline, 30);
 });
 
+check('EMA and RSI match hand-worked values', () => {
+  const { ema, rsi, closes } = require('./underlying-research');
+  assert.deepStrictEqual(ema([1, 2, 3, 7], 3), [null, null, 2, 4.5]);
+  // changes +1,-1,+2: up avg 0.5 then 1.25, down avg 0.5 then 0.25
+  const r = rsi([10, 11, 10, 12], 2);
+  assert.deepStrictEqual(r.slice(0, 3), [null, null, 50]);
+  assert.ok(Math.abs(r[3] - 100 * 1.25 / 1.5) < 1e-9);
+  const t0 = T(10).getTime();
+  const five = closes([0, 1, 2, 3, 4, 5, 6].map(m => ({ t: t0 + m * 60000, c: m })), 5);
+  assert.deepStrictEqual(five, [{ end: t0 + 300000, c: 4 }]); // 10:05 bucket still open
+});
+
+check('research exits: EMA, RSI, levels; no look-ahead; mirrored for puts', () => {
+  const { RESEARCH_VARIANTS, researchTrigger } = require('./underlying-research');
+  const v = (id) => RESEARCH_VARIANTS.find(x => x.id === id);
+  // `flip` mirrors prices around 700 so every case is also run as a put.
+  for (const flip of [1, -1]) {
+    const px = (c) => 700 + flip * (c - 700);
+    const mk = (day0, f) => Array.from({ length: 180 }, (_, m) => { const c = px(f(m)); return { t: day0 + m * 60000, o: c, h: c, l: c, c, v: 1 }; });
+    const open = T(9, 30).getTime();
+    const s = { ...sig, dir: flip > 0 ? 'LONG' : 'SHORT', cp: flip > 0 ? 'CALL' : 'PUT', signalTime: T(10, 30).toISOString() };
+    const prior = mk(open - 3 * 86400000, m => 698 + m * 0.01); // 698.00-699.79
+    // Rises to 10:30 (703), then falls 0.1 a minute.
+    const bars = mk(open, m => (m < 60 ? 700 + m * 0.05 : 702.95 - (m - 59) * 0.1));
+    for (const id of ['ema9x21-1m', 'ema9x21-5m', 'rsi14-cross50-5m']) {
+      const r = researchTrigger(s, bars, prior, v(id));
+      assert.ok(r.triggerTime > T(10, 30).getTime(), id);
+      // Bars after the trigger must not change it.
+      const cut = bars.filter(b => b.t + 60000 <= r.triggerTime);
+      assert.strictEqual(researchTrigger(s, cut, prior, v(id)).triggerTime, r.triggerTime, id);
+    }
+    // Nearest level is the edge of the opening range, 701.45.
+    const b = researchTrigger(s, bars, prior, v('support-resistance-break'));
+    assert.ok(Math.abs(b.level - px(701.45)) < 1e-6);
+    assert.ok(flip * (b.triggerSpot - b.level) < 0);
+    // Before 10:00 the opening range is unknown: yesterday's edge is nearest.
+    const early = researchTrigger({ ...s, signalTime: T(9, 50).toISOString() }, bars, prior, v('support-resistance-break'));
+    assert.ok(Math.abs(early.level - px(699.79)) < 1e-6);
+    // Gamma levels come from the signal's own log row.
+    const g = researchTrigger({ ...s, gamma: { callWall: px(705), putWall: px(701), gammaFlip: px(690) } }, bars, prior, v('gamma-level-break'));
+    assert.strictEqual(g.level, px(701));
+    assert.strictEqual(researchTrigger(s, bars, prior, v('gamma-level-break')).inapplicable, true);
+    // No level ahead of price: no target.
+    assert.strictEqual(researchTrigger(s, bars, prior, v('next-level-target')).inapplicable, true);
+    const up = researchTrigger({ ...s, signalTime: T(9, 31).toISOString() }, bars, mk(open - 86400000, () => 702), v('next-level-target'));
+    assert.ok(Math.abs(up.level - px(702)) < 1e-6 && flip * (up.triggerSpot - up.level) > 0);
+  }
+});
+
 check('daily loss sequencing: limit vs two-losses vs both', () => {
   // 5 losing trades same day, each -58, exits before next signal.
   const mk = (min) => ({
