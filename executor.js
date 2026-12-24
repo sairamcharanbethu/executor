@@ -6,7 +6,7 @@
  * parses 0DTE signals, applies Sai's risk rules, 1 contract per signal.
  *
  * Modes:
- *  - Shadow (LIVE_TRADING!=1 or KILL file): simulated entry at signal ask,
+ *  - Shadow (LIVE_TRADING!=1, blank SIGNAL_AUTHOR_ALLOWLIST or KILL file): simulated entry at signal ask,
  *    exits from Yahoo 1m bars at -25% stop / +60% TP, force-exit 15:55 ET.
  *  - Live + ENTRY_ONLY=1: real SnapTrade entry; Sai exits manually;
  *    executor only confirms fill + detects manual exit to free the slot.
@@ -26,7 +26,7 @@
  *  STOP_PCT, TP_PCT (shadow only), TRAIL_ARM_PCT, TRAIL_GIVEBACK_PCT,
  *  FORCE_EXIT_ET, IB_HOST, IB_PORT, IB_CLIENT_ID
  *  LIVE_TRADING, ENTRY_ONLY, LIVE_INCLUDE_PRE10, MAX_PREMIUM_USD,
- *  SNAPTRADE_* (see live.js)
+ *  SIGNAL_AUTHOR_ALLOWLIST (required for live), SNAPTRADE_* (see live.js)
  */
 const fs = require('fs');
 const http = require('http');
@@ -193,7 +193,7 @@ async function handleSignal(msg) {
     saveState();
     return { action: 'ignored', reason: 'author not allowlisted', ...base };
   }
-  if (authorOk === null) log('warn', 'SIGNAL_AUTHOR_ALLOWLIST unset — author check log-only');
+  if (authorOk === null) log('warn', 'SIGNAL_AUTHOR_ALLOWLIST unset — any author accepted, simulated entries only');
   if (msg.historical) { saveState(); return { action: 'ignored', reason: 'historical', ...base }; }
   // Dedupe redeliveries (monitor webhook retries / rescans): same message
   // id never trades twice.
@@ -1100,6 +1100,7 @@ function apiStatus() {
     mode: live.liveEnabled() ? 'live' : 'shadow',
     entryOnly: live.ENTRY_ONLY,
     killSwitch: killSwitchOn(),
+    authorAllowlistMissing: live.authorAllowlistMissing(),
     alertsEnabled,
     uptimeSec: Math.floor((Date.now() - STARTED_AT) / 1000),
     startedAt: new Date(STARTED_AT).toISOString(),
@@ -1261,6 +1262,10 @@ server.listen(PORT, () => {
     }
   }
 });
+if (live.authorAllowlistMissing()) {
+  log('error', 'LIVE_TRADING=1 but SIGNAL_AUTHOR_ALLOWLIST is blank: live entries refused, new signals are simulated only (open live positions still managed)');
+  alert('Executor WARNING: LIVE_TRADING=1 but SIGNAL_AUTHOR_ALLOWLIST is blank — live entries refused, new signals are simulated only. Open live positions are still managed.');
+}
 if (!SIGNAL_SECRET) log('error', 'SIGNAL_SECRET not set: /signal and /live-check will reject all requests');
 process.on('unhandledRejection', (e) => {
   log('error', `unhandledRejection: ${e && e.message || e}`);
