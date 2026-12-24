@@ -298,8 +298,11 @@ class Harness {
     await settle();
     mock.timers.reset();
     console.log = this.consoleLog;
-    // Retries: a late recorder write can land while the folder is emptied.
-    fs.rmSync(this.dataDir, { recursive: true, force: true, maxRetries: 10, retryDelay: 20 });
+    // A late recorder write can land while the folder is being emptied.
+    for (let tries = 0; ; tries++) {
+      try { fs.rmSync(this.dataDir, { recursive: true, force: true }); break; }
+      catch (e) { if (e.code !== 'ENOTEMPTY' || tries >= 20) throw e; await settle(); }
+    }
   }
 }
 
