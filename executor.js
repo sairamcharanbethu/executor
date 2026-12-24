@@ -17,8 +17,13 @@
  *      trail arm   bid >= fill * (1 + TRAIL_ARM_PCT)         [0.30]
  *      trail exit  bid <= peakBid - TRAIL_GIVEBACK_PCT*fill  [0.15]
  *                  (TRAIL_GIVEBACK_GAIN_PCT widens it for big winners; off)
+ *      time stop   TIME_STOP_MINUTES after the fill, not in profit [off]
  *      force-exit  at/after FORCE_EXIT_ET                    [15:50]
  *                  (same distance before the bell on early closes: 12:50)
+ *      underlying  the ETF's 1m close moves UNDERLYING_STOP_BP against the
+ *                  entry, or crosses VWAP the wrong way (UNDERLYING_VWAP_EXIT=1).
+ *                  Both off by default; they add to the rules above and never
+ *                  replace them. Rules in underlying.js.
  *    No hard take-profit. Exit = SELL_TO_CLOSE MARKET order (Sai,
  *    Dec 20 2026; trailing-stop method). A resting unfilled market exit
  *    alerts and is never replaced with a second sell.
@@ -27,7 +32,7 @@
  *  PORT, DATA_DIR, TICKERS, MAX_OPEN, POLL_SECONDS
  *  STOP_PCT, TP_PCT (shadow only), TRAIL_ARM_PCT, TRAIL_GIVEBACK_PCT,
  *  TRAIL_GIVEBACK_GAIN_PCT, FORCE_EXIT_ET, ENTRY_CUTOFF_MINUTES, EARLY_CLOSE_DATES,
- *  IB_HOST, IB_PORT, IB_CLIENT_ID
+ *  TIME_STOP_MINUTES, UNDERLYING_STOP_BP, UNDERLYING_VWAP_EXIT, IB_HOST, IB_PORT, IB_CLIENT_ID
  *  LIVE_TRADING, ENTRY_ONLY, LIVE_INCLUDE_PRE10, MAX_PREMIUM_USD,
  *  SIGNAL_AUTHOR_ALLOWLIST (required for live), SNAPTRADE_* (see live.js)
  */
@@ -37,6 +42,7 @@ const path = require('path');
 const live = require('./live');
 const { decideExit, trailGiveback, parseForceExitEt } = require('./exit-logic');
 const { forceExitMinutesFor } = require('./market-hours');
+const { decideUnderlyingExit, parseStopBp } = require('./underlying');
 const { IBFeed, contractFor } = require('./ibfeed');
 const { alert, alertsEnabled } = require('./alerts');
 const { HTML: DASHBOARD_HTML } = require('./dashboard');
@@ -65,9 +71,21 @@ const EXIT_CFG = {
   trailArmPct: parseFloat(process.env.TRAIL_ARM_PCT || '0.30'),
   trailGivebackPct: parseFloat(process.env.TRAIL_GIVEBACK_PCT || '0.15'),
   trailGivebackGainPct: parseFloat(process.env.TRAIL_GIVEBACK_GAIN_PCT || '0') || 0,
+  timeStopMinutes: Math.max(0, parseFloat(process.env.TIME_STOP_MINUTES || '0') || 0),
   forceExitMinutes: parseForceExitEt(process.env.FORCE_EXIT_ET || '15:50'),
   staleMs: 10000,
 };
+const UNDERLYING_STOP = parseStopBp(process.env.UNDERLYING_STOP_BP);
+const UNDERLYING_CFG = { spotStopBp: UNDERLYING_STOP.bp, vwapExit: process.env.UNDERLYING_VWAP_EXIT === '1' };
+const UNDERLYING_ON = !live.ENTRY_ONLY && (UNDERLYING_CFG.spotStopBp > 0 || UNDERLYING_CFG.vwapExit);
+const underlyingRules = () => [
+  UNDERLYING_CFG.spotStopBp > 0 && `ETF moves ${UNDERLYING_CFG.spotStopBp / 100}% against entry`,
+  UNDERLYING_CFG.vwapExit && 'ETF breaks VWAP',
+].filter(Boolean).join(' or ');
+const extraRules = () => [
+  UNDERLYING_ON && underlyingRules(),
+  EXIT_CFG.timeStopMinutes > 0 && `not in profit after ${EXIT_CFG.timeStopMinutes}m`,
+].filter(Boolean).join(' or ');
 const ENTRY_CUTOFF_MINUTES = parseEntryCutoffMinutes(process.env.ENTRY_CUTOFF_MINUTES);
 // Forced-sale time for a given day (earlier on early-close days).
 const forceExitFor = (day) => forceExitMinutesFor(day, EXIT_CFG.forceExitMinutes);
@@ -482,6 +500,7 @@ async function pollExitsImpl() {
     lastShadowPoll = Date.now();
     pollShadowPositions().catch(e => log('warn', `shadow poll: ${e.message}`));
   }
+  syncUnderlyingBars();
   // Live positions concurrently: per-position busy guard + poll mutex
   // preserve exit-management safety; one slow broker call (15s timeout)
   // cannot head-of-line block another position's force-exit.
@@ -544,6 +563,9 @@ function ensureFeed() {
     const q = feed.quote(key);
     recorder.onTick(key, bid, ask, q ? q.dataType : null);
   });
+  feed.on('bar', (symbol) => {
+    for (const pos of state.open) if (pos.ticker === symbol) checkUnderlying(pos);
+  });
   feed.on('dataType', (key, type) => {
     const pos = state.open.find(p => p.occ === key);
     if (pos) { pos.dataType = type; saveStateThrottled(); }
@@ -584,6 +606,35 @@ function applyDecision(pos, bid, now) {
     triggerExit(pos, d.exit, bid).catch(e => log('error', `triggerExit ${pos.occ}: ${e.message}`));
   }
   return d;
+}
+
+// --- underlying-level exits (off unless UNDERLYING_* is set) ---
+function syncUnderlyingBars() {
+  if (!UNDERLYING_ON || !feed) return;
+  const now = new Date(); const today = dayKey(now);
+  feed.syncBars(new Set(state.open.filter(p => p.mode === 'live' && p.day === today).map(p => p.ticker)));
+}
+// Checked on every completed ETF bar and on each poll. Missing or stale
+// bars never sell; they alert, and the option-price exits carry on.
+function checkUnderlying(pos) {
+  if (!UNDERLYING_ON || pos.mode !== 'live' || !pos.entryConfirmed || pos.exitInFlight || !state.open.includes(pos)) return;
+  const now = new Date();
+  if (dayKey(now) !== pos.day || !inTradingWindow(now)) return;
+  const d = decideUnderlyingExit(pos, feed.completedBars(pos.ticker), now, UNDERLYING_CFG);
+  pos.underlying = { entrySpot: d.entrySpot, spot: d.spot, stopLevel: d.stopLevel, vwap: d.vwap, blind: d.blind };
+  if (d.blind) {
+    if (!pos.underlyingBlindSince) pos.underlyingBlindSince = Date.now();
+    if (Date.now() - pos.underlyingBlindSince >= 60000 && Date.now() - (pos.underlyingBlindAlertedAt || 0) >= 300000) {
+      pos.underlyingBlindAlertedAt = Date.now();
+      const why = [d.blind, feed.barsError(pos.ticker)].filter(Boolean).join('; ');
+      record({ event: 'underlying_blind', occ: pos.occ, reason: why });
+      log('error', `UNDERLYING BLIND ${pos.occ}: ${why} — option stop/trail/force-exit still active`);
+      alert(`Executor WARNING: no usable ${pos.ticker} price bars for ${pos.occ} (${why}) — underlying exit inactive, option stop/trail/force-exit still active`, 'underlying-blind-' + pos.occ, 300000);
+    }
+  } else pos.underlyingBlindSince = null;
+  if (!d.exit) return;
+  record({ event: 'underlying_exit', occ: pos.occ, reason: d.exit, ...pos.underlying });
+  triggerExit(pos, d.exit, pos.lastBid).catch(e => log('error', `triggerExit ${pos.occ}: ${e.message}`));
 }
 
 // Matching recent orders for reconciliation (entry BUY* / exit SELL*).
@@ -1059,6 +1110,7 @@ async function pollLivePositionImpl(pos) {
   // position was seen held and fill is >5 min old (feed lag guard).
   if (pos.lastPositionsCheckAt && Date.now() - pos.lastPositionsCheckAt < 15000) {
     if (!pos.exitInFlight) applyDecision(pos, pos.lastBid, now);
+    checkUnderlying(pos);
     return;
   }
   pos.lastPositionsCheckAt = Date.now();
@@ -1070,6 +1122,7 @@ async function pollLivePositionImpl(pos) {
 
   // Force-exit / stale-data check on the poll loop (ticks handle the rest).
   if (!pos.exitInFlight) applyDecision(pos, pos.lastBid, now);
+  checkUnderlying(pos);
 }
 
 // --- dashboard / status API ---
@@ -1091,6 +1144,8 @@ function eventSummary(e) {
     case 'live_exit_stale_retry': return `Stale exit state retry ${o}`;
     case 'live_exit_place_failed': return `Exit place FAILED ${o}: ${e.error || ''}`;
     case 'live_exit': case 'shadow_exit': return `Exit filled ${o} @ $${e.exitPrice} (${e.reason}) P&L $${e.pnl}`;
+    case 'underlying_exit': return `${e.reason === 'vwap-break' ? 'VWAP break' : 'Underlying stop'} ${o}: ETF ${e.spot} (entry ${e.entrySpot})`;
+    case 'underlying_blind': return `Underlying exit inactive ${o}: ${e.reason}`;
     case 'manual_exit_detected': return `Manual exit detected ${o} (${e.reason})`;
     case 'ib_data_unhealthy': return `IB data unhealthy ${o} ${e.reason || ('dataType=' + e.dataType)}`;
     case 'ib_error': return `IB error ${e.code} ${o}: ${e.message || ''}`;
@@ -1139,6 +1194,7 @@ function apiStatus() {
       stopPct: EXIT_CFG.stopPct, trailArmPct: EXIT_CFG.trailArmPct,
       trailGivebackPct: EXIT_CFG.trailGivebackPct,
       trailGivebackGainPct: EXIT_CFG.trailGivebackGainPct,
+      extraExits: extraRules() || null,
       forceExitEt: hhmm(forceExitFor(dayKey(new Date()))),
       tradingWindow: `Mon-Fri 09:30-${formatEt(entryCutoff(dayKey(new Date())))} ET`, inWindow: inEntryWindow(new Date()),
     },
@@ -1229,7 +1285,7 @@ const server = http.createServer((req, res) => {
 
 server.listen(PORT, () => {
   log('info', `Signal executor (${live.liveEnabled() ? 'LIVE' : 'SHADOW'}) listening on :${PORT}, tickers=${TICKERS.join(',')} maxOpen=${MAX_OPEN} entryOnly=${live.ENTRY_ONLY}`);
-  alert(`Executor started: mode ${live.liveEnabled() ? 'LIVE' : 'SHADOW'}, ${live.ENTRY_ONLY ? 'entry-only (manual exits)' : `live exits: stop -${EXIT_CFG.stopPct*100}%, trail arm +${EXIT_CFG.trailArmPct*100}% / ${EXIT_CFG.trailGivebackPct*100}pp giveback, force-exit ${hhmm(forceExitFor(dayKey(new Date())))} ET`}, tickers ${TICKERS.join(',')}, max open ${MAX_OPEN}, kill switch ${killSwitchOn() ? 'ON' : 'off'}.${process.env.DASHBOARD_URL ? ` Dashboard: ${process.env.DASHBOARD_URL}` : ''}`);
+  alert(`Executor started: mode ${live.liveEnabled() ? 'LIVE' : 'SHADOW'}, ${live.ENTRY_ONLY ? 'entry-only (manual exits)' : `live exits: stop -${EXIT_CFG.stopPct*100}%, trail arm +${EXIT_CFG.trailArmPct*100}% / ${EXIT_CFG.trailGivebackPct*100}pp giveback${extraRules() ? `, or ${extraRules()}` : ''}, force-exit ${hhmm(forceExitFor(dayKey(new Date())))} ET`}, tickers ${TICKERS.join(',')}, max open ${MAX_OPEN}, kill switch ${killSwitchOn() ? 'ON' : 'off'}.${process.env.DASHBOARD_URL ? ` Dashboard: ${process.env.DASHBOARD_URL}` : ''}`);
   // Bid-path recorder runs regardless of entry mode (passive research).
   try {
     ensureRecorder();
@@ -1247,7 +1303,7 @@ server.listen(PORT, () => {
     }
   } catch (e) { log('warn', `recorder boot: ${e.message}`); }
   {
-    if (!live.ENTRY_ONLY) log('info', `Live exit rules: stop -${EXIT_CFG.stopPct * 100}% of fill; trail arms +${EXIT_CFG.trailArmPct * 100}%, exits on ${EXIT_CFG.trailGivebackPct * 100}pp-of-fill giveback from peak bid; force-exit ${hhmm(forceExitFor(dayKey(new Date())))} ET; no hard TP`);
+    if (!live.ENTRY_ONLY) log('info', `Live exit rules: stop -${EXIT_CFG.stopPct * 100}% of fill; trail arms +${EXIT_CFG.trailArmPct * 100}%, exits on ${EXIT_CFG.trailGivebackPct * 100}pp-of-fill giveback from peak bid; ${extraRules() ? `also exits when ${extraRules()}; ` : ''}force-exit ${hhmm(forceExitFor(dayKey(new Date())))} ET; no hard TP`);
     ensureFeed();
     // Restart safety / boot reconciliation (adversarial review #1/#2):
     // reserved or placed-unknown entries are un-reserved and reconciled
@@ -1294,6 +1350,7 @@ if (live.authorAllowlistMissing()) {
   log('error', 'LIVE_TRADING=1 but SIGNAL_AUTHOR_ALLOWLIST is blank: live entries refused, new signals are simulated only (open live positions still managed)');
   alert('Executor WARNING: LIVE_TRADING=1 but SIGNAL_AUTHOR_ALLOWLIST is blank — live entries refused, new signals are simulated only. Open live positions are still managed.');
 }
+if (UNDERLYING_STOP.error) { log('error', UNDERLYING_STOP.error); alert(`Executor WARNING: ${UNDERLYING_STOP.error}`); }
 if (!SIGNAL_SECRET) log('error', 'SIGNAL_SECRET not set: /signal and /live-check will reject all requests');
 process.on('unhandledRejection', (e) => {
   log('error', `unhandledRejection: ${e && e.message || e}`);

@@ -11,6 +11,7 @@
  *  'bid'  (key, bid, ask)      tickPrice BID for a subscribed key
  *  'tick' (key, bid, ask)      tickPrice BID or ASK (bid-path recorder)
  *  'dataType' (key, type)      marketDataType for a subscribed key
+ *  'bar' (symbol)              a 1-minute ETF bar completed (syncBars)
  *  'connected' / 'disconnected'
  *  'ibError' (code, message, key|null)
  */
@@ -37,6 +38,14 @@ function contractFor(pos) {
   };
 }
 
+// The ETF itself (SPY, IWM), for underlying-level exits.
+function stockContract(symbol) {
+  const { SecType } = require('@stoqey/ib');
+  return { symbol, secType: SecType.STK, exchange: 'SMART', currency: 'USD' };
+}
+// IB refuses an identical historical request within 15s.
+const BARS_RETRY_MS = 30000;
+
 class IBFeed extends EventEmitter {
   constructor() {
     super();
@@ -46,6 +55,7 @@ class IBFeed extends EventEmitter {
     this.subs = new Map(); // key -> { reqId, contract, bid, ask, dataType, lastBidAt }
     this.reqToKey = new Map();
     this.nextReqId = 1000;
+    this.barSubs = new Map(); // symbol -> { reqId, bars: Map(t -> bar), requestedAt, loaded, error }
     this.reconnectTimer = null;
     this.backoffMs = 2000;
     this.stopped = false;
@@ -63,6 +73,7 @@ class IBFeed extends EventEmitter {
       log('info', `connected to IB Gateway ${IB_HOST}:${IB_PORT} clientId=${IB_CLIENT_ID}`);
       this.emit('connected');
       for (const [key, sub] of this.subs) this._request(key, sub);
+      this.syncBars(this.barSubs.keys());
     });
     ib.on(EventName.disconnected, () => {
       if (this.connected) log('warn', 'disconnected from IB Gateway');
@@ -73,6 +84,7 @@ class IBFeed extends EventEmitter {
       for (const sub of this.subs.values()) {
         sub.requested = false; sub.dataType = null; sub.bid = null; sub.ask = null; sub.lastBidAt = null;
       }
+      for (const sub of this.barSubs.values()) this._resetBars(sub);
       if (!this.disconnectedSince) this.disconnectedSince = Date.now();
       this.emit('disconnected');
       this._scheduleReconnect();
@@ -82,7 +94,21 @@ class IBFeed extends EventEmitter {
       // 2104/2106/2158 = data-farm OK notices; 2103/2105/2157 = farm broken.
       if ([2104, 2106, 2158].includes(code)) { log('info', `farm ok (${code}) ${err.message}`); return; }
       log('warn', `error code=${code} reqId=${reqId} key=${key}: ${err.message}`);
-      this.emit('ibError', code, err.message, key);
+      // 2100-2999 are warnings that leave the request running.
+      const barSub = this._barSub(reqId);
+      if (barSub && !(code >= 2100 && code < 3000)) { this._resetBars(barSub.sub); barSub.sub.error = `${code} ${err.message}`; }
+      this.emit('ibError', code, err.message, key || (barSub && barSub.symbol) || null);
+    });
+    // The whole session so far, then the forming bar every few seconds.
+    ib.on(EventName.historicalData, (reqId, time, o, h, l, c, v) => {
+      const hit = this._barSub(reqId);
+      if (!hit) return;
+      if (String(time).startsWith('finished')) { hit.sub.loaded = true; this.emit('bar', hit.symbol); return; }
+      this._putBar(hit, time, o, h, l, c, v);
+    });
+    ib.on(EventName.historicalDataUpdate, (reqId, time, o, h, l, c, v) => {
+      const hit = this._barSub(reqId);
+      if (hit && this._putBar(hit, time, o, h, l, c, v) && hit.sub.loaded) this.emit('bar', hit.symbol);
     });
     ib.on(EventName.tickPrice, (reqId, field, value) => {
       const key = this.reqToKey.get(reqId);
@@ -136,6 +162,55 @@ class IBFeed extends EventEmitter {
       log('info', `subscribed ${key} reqId=${sub.reqId}`);
     } catch (e) { sub.requested = false; log('warn', `reqMktData ${key} failed: ${e.message}`); }
   }
+
+  // --- 1-minute ETF bars ---
+  _barSub(reqId) {
+    for (const [symbol, sub] of this.barSubs) if (sub.reqId != null && sub.reqId === reqId) return { symbol, sub };
+    return null;
+  }
+  _resetBars(sub) { sub.reqId = null; sub.bars = new Map(); sub.loaded = false; }
+  // Returns true when this is a new minute, i.e. the previous bar completed.
+  _putBar({ sub }, time, o, h, l, c, v) {
+    const t = Number(time) * 1000; // formatDate 2: epoch seconds
+    if (!isFinite(t) || !(c > 0)) return false;
+    const isNew = !sub.bars.has(t);
+    sub.bars.set(t, { t, o, h, l, c, v: v > 0 ? Number(v) : 0 });
+    return isNew;
+  }
+
+  // Keep 1-minute bars flowing for exactly these symbols. Call it as often
+  // as you like: failed requests are retried, at most every 30s.
+  syncBars(symbols) {
+    const want = new Set(symbols);
+    for (const [symbol, sub] of this.barSubs) {
+      if (want.has(symbol)) continue;
+      if (this.connected && sub.reqId != null) { try { this.ib.cancelHistoricalData(sub.reqId); } catch (_) {} }
+      // Keep the request time so a quick re-subscribe respects IB pacing.
+      this._resetBars(sub);
+      if (Date.now() - sub.requestedAt > BARS_RETRY_MS) this.barSubs.delete(symbol);
+    }
+    for (const symbol of want) {
+      let sub = this.barSubs.get(symbol);
+      if (!sub) { sub = { requestedAt: 0, error: null }; this._resetBars(sub); this.barSubs.set(symbol, sub); }
+      if (!this.connected || sub.reqId != null || Date.now() - sub.requestedAt < BARS_RETRY_MS) continue;
+      sub.reqId = this.nextReqId++;
+      sub.requestedAt = Date.now();
+      sub.error = null;
+      try {
+        // Regular hours only, so the session starts at 09:30 for VWAP.
+        this.ib.reqHistoricalData(sub.reqId, stockContract(symbol), '', '1 D', '1 min', 'TRADES', 1, 2, true);
+        log('info', `requested 1m bars ${symbol} reqId=${sub.reqId}`);
+      } catch (e) { this._resetBars(sub); sub.error = e.message; log('warn', `1m bars ${symbol} failed: ${e.message}`); }
+    }
+  }
+
+  // Completed bars only: the newest one is still forming.
+  completedBars(symbol) {
+    const sub = this.barSubs.get(symbol);
+    if (!sub || !sub.loaded) return [];
+    return [...sub.bars.values()].sort((a, b) => a.t - b.t).slice(0, -1);
+  }
+  barsError(symbol) { const sub = this.barSubs.get(symbol); return (sub && sub.error) || null; }
 
   subscribe(key, contract) {
     if (this.subs.has(key)) return this.subs.get(key);
