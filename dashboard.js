@@ -50,6 +50,7 @@ async function refresh(){
   document.getElementById('cards').innerHTML =
     card('Mode', esc(s.mode.toUpperCase())+(s.killSwitch?' (kill switch on)':'')+(s.entryOnly?' · entry-only':' · live exits'), s.mode==='live'?'warn':'ok') +
     card('Kill switch', s.killSwitch?'ON — trading halted':'off', s.killSwitch?'bad':'ok') +
+    (s.authorAllowlistMissing ? card('Live entries', 'BLOCKED — no approved authors', 'bad') : '') +
     card('Uptime', Math.floor(s.uptimeSec/3600)+'h '+Math.floor(s.uptimeSec%3600/60)+'m') +
     card('IB Gateway', ibOk?'connected':'DISCONNECTED', ibOk?'ok':'bad') +
     card('Market data type', esc(dt)+(dt==='1'?' (live)':''), dt==='1'?'ok':(dt==='—'?'':'bad')) +

@@ -8,8 +8,15 @@ with live auto-exits driven by IB Gateway OPRA bid ticks.
 ## Safety model
 
 - **Shadow by default.** Live entries require `LIVE_TRADING=1`,
-  SnapTrade credentials in env, and no `KILL` file in `DATA_DIR`.
-  The kill switch is re-checked before every entry.
+  SnapTrade credentials in env, a non-blank `SIGNAL_AUTHOR_ALLOWLIST`,
+  and no `KILL` file in `DATA_DIR`. The kill switch is re-checked
+  before every entry.
+- **Approved authors only.** `SIGNAL_AUTHOR_ALLOWLIST` is a
+  comma-separated list of Discord author names (exact match). Signals
+  from anyone else are rejected, in shadow mode too. If it is blank,
+  live entries are refused even with `LIVE_TRADING=1`: the executor
+  logs an error, alerts, and simulates new signals instead. It keeps
+  running so that open live positions still get their exits.
 - Scope is allowlist-driven (`TICKERS`, default `SPY,IWM`); SPX is
   hard-blocked in code. 1 contract per idea, no adds, max open cap,
   duplicate-contract and stale-signal guards (`guards.js`).
@@ -40,6 +47,7 @@ recorded evidence.
 ```sh
 npm install
 node test-exit.js   # unit tests, no deps beyond dev
+node test-live-gate.js   # live-entry gate, against a fake broker
 node executor.js    # shadow unless env enables live (see .env.example)
 node tune-exits.js /path/to/data --sequencing
 ```

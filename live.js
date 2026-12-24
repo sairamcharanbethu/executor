@@ -2,19 +2,30 @@
 /*
  * Live order placement via SnapTrade Personal API key (Dec 18, 2026).
  * Gated: LIVE_TRADING=1 AND SNAPTRADE_CLIENT_ID / SNAPTRADE_CONSUMER_KEY /
- * SNAPTRADE_ACCOUNT_ID present AND no KILL file in DATA_DIR. Otherwise the
- * executor stays in shadow mode. Keys live only in the host .env; never log
+ * SNAPTRADE_ACCOUNT_ID present AND SIGNAL_AUTHOR_ALLOWLIST non-blank AND no
+ * KILL file in DATA_DIR. Otherwise the executor stays in shadow mode. Keys live only in the host .env; never log
  * them. 1 contract, limit orders only, premium cap, kill switch.
  */
 const fs = require('fs');
 const path = require('path');
+const { parseAllowlist } = require('./guards');
 
 const DATA_DIR = process.env.DATA_DIR || '/app/data';
 const MAX_PREMIUM_USD = parseFloat(process.env.MAX_PREMIUM_USD || '350');
 const SLIPPAGE = parseFloat(process.env.SLIPPAGE || '0.03');
 
+// Live trading was requested but no approved signal author is configured:
+// any author could trigger a real order, so new entries stay simulated.
+// Gates entries only. Open live positions keep their exits, which is why
+// this does not stop the process at boot.
+function authorAllowlistMissing() {
+  return process.env.LIVE_TRADING === '1'
+    && parseAllowlist(process.env.SIGNAL_AUTHOR_ALLOWLIST).length === 0;
+}
+
 function liveEnabled() {
   return process.env.LIVE_TRADING === '1'
+    && !authorAllowlistMissing()
     && !!process.env.SNAPTRADE_CLIENT_ID
     && !!process.env.SNAPTRADE_CONSUMER_KEY
     && !!process.env.SNAPTRADE_ACCOUNT_ID
@@ -162,4 +173,4 @@ async function listAccounts() {
   return (res.data || []).map(a => ({ id: a.id, name: a.name, number: a.number, institution: a.institution_name }));
 }
 
-module.exports = { liveEnabled, occ21, orderForm, impact, place, quote, orderStatus, cancel, extractFillPrice, positions, recentOrders, listAccounts, MAX_PREMIUM_USD, SLIPPAGE, ENTRY_ONLY: process.env.ENTRY_ONLY === '1' };
+module.exports = { liveEnabled, authorAllowlistMissing, occ21, orderForm, impact, place, quote, orderStatus, cancel, extractFillPrice, positions, recentOrders, listAccounts, MAX_PREMIUM_USD, SLIPPAGE, ENTRY_ONLY: process.env.ENTRY_ONLY === '1' };
