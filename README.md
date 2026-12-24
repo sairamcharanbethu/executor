@@ -69,6 +69,12 @@ trailing 20-day median + London-direction-agree (`session.js`).
 grid, time stops (10/20/30/45 min), entry-price variants, scale-out variants, spread/time/
 ticker/gamma/session filters, daily-loss sequencing, and an
 underlying-level exit test (spot-stop 10/15/20/30bp + VWAP break).
+That test also compares six offline-only ideas (`underlying-research.js`):
+9/21 EMA cross on 1- and 5-minute bars, RSI(14) through 50 on 5-minute
+bars, a close through the nearest support/resistance (previous day's
+high/low, first 30 minutes' range) or gamma level, and selling at the
+next such level in the trade's favour. Only levels known at the signal
+are used.
 Nothing from shadow goes live without explicit approval after
 recorded evidence.
 

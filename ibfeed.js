@@ -98,7 +98,10 @@ class IBFeed extends EventEmitter {
       log('warn', `error code=${code} reqId=${reqId} key=${key}: ${err.message}`);
       // 1101: IB's own link came back but subscriptions were lost. It has no
       // request id, and our socket never dropped.
-      if (code === 1101) for (const sub of this.barSubs.values()) this._resetBars(sub);
+      if (code === 1101) {
+        for (const sub of this.barSubs.values()) this._resetBars(sub);
+        for (const k of this.subs.keys()) this.resubscribe(k);
+      }
       // 2100-2999 are warnings that leave the request running.
       const barSub = this._barSub(reqId);
       if (barSub && !(code >= 2100 && code < 3000)) { this._resetBars(barSub.sub); barSub.sub.error = `${code} ${err.message}`; }
@@ -230,6 +233,19 @@ class IBFeed extends EventEmitter {
     this.reqToKey.set(sub.reqId, key);
     this._request(key, sub);
     return sub;
+  }
+
+  // Ask for a contract's prices again under a new request id. The old quote
+  // is dropped: exits wait for a fresh live one.
+  resubscribe(key) {
+    const sub = this.subs.get(key);
+    if (!sub || !this.connected) return;
+    try { this.ib.cancelMktData(sub.reqId); } catch (_) {}
+    this.reqToKey.delete(sub.reqId);
+    sub.reqId = this.nextReqId++;
+    this.reqToKey.set(sub.reqId, key);
+    sub.requested = false; sub.bid = null; sub.ask = null; sub.lastBidAt = null;
+    this._request(key, sub);
   }
 
   unsubscribe(key) {

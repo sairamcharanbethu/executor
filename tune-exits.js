@@ -22,6 +22,7 @@ const https = require('https');
 const { trailGiveback, timeStopHit } = require('./exit-logic');
 const { forceExitMinutesFor } = require('./market-hours');
 const { BAR_MS, sessionBars, vwapSeries, isBullish, toMs, entryIndex, spotStopLevel, beyond, wrongSide } = require('./underlying');
+const { RESEARCH_VARIANTS, researchTrigger } = require('./underlying-research');
 
 const FORCE_EXIT_MINUTES = 15 * 60 + 50; // 15:50 ET
 const CURRENT = { stopPct: 0.25, armPct: 0.30, givebackPp: 0.15, gainPct: 0, hardTpPct: null };
@@ -683,6 +684,8 @@ function formatFilters(f, totalEntries) {
  * against the trade direction (only when entry was on the right side
  * of VWAP). Exit price = first recorded option bid tick at/after the
  * trigger bar close; if current exits fire first, result is unchanged.
+ * Also compared, offline only: 9/21 EMA cross, RSI through 50, and
+ * support/resistance (underlying-research.js).
  * Underlying 1m bars: Yahoo, fetched nightly and cached in the data
  * dir as underlying-YYYY-MM-DD-TICKER.json (Yahoo 1m retention is
  * only ~7 days, so the cache is what makes history accumulate).
@@ -694,8 +697,10 @@ const UNDERLYING_VARIANTS = [
   { id: 'spot-stop-20bp', kind: 'spot', bp: 20 },
   { id: 'spot-stop-30bp', kind: 'spot', bp: 30 },
   { id: 'vwap-break', kind: 'vwap' },
+  ...RESEARCH_VARIANTS, // offline only: EMA, RSI, support/resistance
 ];
-function underlyingTrigger(signal, bars, variant) {
+function underlyingTrigger(signal, bars, variant, prior) {
+  if (variant.kind !== 'spot' && variant.kind !== 'vwap') return researchTrigger(signal, bars, prior, variant);
   const bs = sessionBars(bars);
   const entryIdx = entryIndex(bs, toMs(signal.signalTime));
   if (entryIdx < 0) return null;
@@ -714,11 +719,11 @@ function underlyingTrigger(signal, bars, variant) {
   }
   return { entrySpot };
 }
-function simulateUnderlyingExit(signal, ticks, bars, variant, opts) {
+function simulateUnderlyingExit(signal, ticks, bars, variant, opts, prior) {
   const slippage = opts && opts.slippage != null ? opts.slippage : 0.03;
   const baseline = simulateSignal(signal, ticks, { ...CURRENT, slippage });
   if (!baseline) return null;
-  const trig = underlyingTrigger(signal, bars, variant);
+  const trig = underlyingTrigger(signal, bars, variant, prior);
   if (!trig || trig.inapplicable || trig.triggerTime == null
       || trig.triggerTime >= baseline.exitTime) {
     return { ...baseline, underlyingTriggered: false, inapplicable: !!(trig && trig.inapplicable) };
@@ -741,7 +746,8 @@ function underlyingReport(entries, underlyingByKey, opts) {
     simulateSignal(e.signal, e.ticks, { ...CURRENT, slippage: opts && opts.slippage != null ? opts.slippage : 0.03 })));
   const rows = UNDERLYING_VARIANTS.map(variant => {
     const results = withBars.map(e => simulateUnderlyingExit(
-      e.signal, e.ticks, underlyingByKey.get(`${e.signal.day}|${e.signal.ticker}`), variant, opts));
+      e.signal, e.ticks, underlyingByKey.get(`${e.signal.day}|${e.signal.ticker}`), variant, opts,
+      underlyingByKey.get(`${e.signal.day}|${e.signal.ticker}|prior`)));
     const summary = summarize(results);
     return {
       id: variant.id, summary,
@@ -759,6 +765,7 @@ function formatUnderlying(rep) {
   for (const r of rep.rows) {
     lines.push(`  ${r.id.padEnd(34)} ${fmtSummary(r.summary)}  triggered ${r.triggered}${r.inapplicable ? ` inapplicable ${r.inapplicable}` : ''}  delta vs baseline $${r.deltaVsBaseline}`);
   }
+  lines.push(`  ${rep.rows.length} rules compared on ${rep.withBars} trades: with this many, one will look good by chance.${rep.withBars < 30 ? ' WARNING: small sample (<30) — do not turn any on from this.' : ''} "inapplicable" = no data, or already against the trade at entry.`);
   return lines.join('\n');
 }
 // Fetch + cache Yahoo 1m underlying bars for needed ticker/days.
@@ -802,7 +809,9 @@ async function ensureUnderlying(dataDir, entries, existing) {
   const needed = new Map(); // ticker -> Set(days missing or today)
   for (const e of entries) {
     const k = `${e.signal.day}|${e.signal.ticker}`;
-    if (!byKey.has(k) || e.signal.day === today) {
+    // Days cached before previous-session bars were kept are fetched again
+    // while Yahoo still has them.
+    if (!byKey.has(k) || !byKey.has(`${k}|prior`) || e.signal.day === today) {
       if (!needed.has(e.signal.ticker)) needed.set(e.signal.ticker, new Set());
       needed.get(e.signal.ticker).add(e.signal.day);
     }
@@ -810,13 +819,22 @@ async function ensureUnderlying(dataDir, entries, existing) {
   for (const [ticker, days] of needed) {
     const bars = await fetchYahoo1m(ticker);
     if (!bars) continue;
+    const byDay = new Map();
+    for (const b of bars) {
+      const d = etDayFmt.format(new Date(b.t));
+      if (!byDay.has(d)) byDay.set(d, []);
+      byDay.get(d).push(b);
+    }
     for (const day of days) {
-      const dayBars = bars.filter(b => etDayFmt.format(new Date(b.t)) === day);
+      const dayBars = byDay.get(day) || [];
+      const priorDay = [...byDay.keys()].filter(d => d < day).sort().pop();
+      const prior = priorDay ? byDay.get(priorDay) : null;
       if (!dayBars.length) continue;
       byKey.set(`${day}|${ticker}`, dayBars);
+      if (prior) byKey.set(`${day}|${ticker}|prior`, prior);
       try {
         fs.writeFileSync(path.join(dataDir, `underlying-${day}-${ticker}.json`),
-          JSON.stringify({ ticker, day, fetchedAt: new Date().toISOString(), bars: dayBars }));
+          JSON.stringify({ ticker, day, fetchedAt: new Date().toISOString(), bars: dayBars, prior }));
       } catch (_) {}
     }
   }
@@ -864,6 +882,7 @@ function loadData(dataDir, opts) {
         const row = JSON.parse(fs.readFileSync(path.join(dataDir, f), 'utf8'));
         if (row && row.day && row.ticker && Array.isArray(row.bars)) {
           underlyingByKey.set(`${row.day}|${row.ticker}`, row.bars);
+          if (Array.isArray(row.prior)) underlyingByKey.set(`${row.day}|${row.ticker}|prior`, row.prior);
         }
       } catch (_) {}
     }
