@@ -141,13 +141,13 @@ class FakeSnapTrade {
 
 // --- fake Interactive Brokers ---
 class FakeIB {
-  constructor() { this.subs = new Map(); this.contracts = []; this.orderCalls = []; this.api = null; }
+  constructor() { this.subs = new Map(); this.contracts = []; this.barReqs = new Map(); this.barHistory = []; this.barsFail = null; this.orderCalls = []; this.api = null; }
 
   sdk() {
     const ib = this;
-    const EventName = { connected: 'connected', disconnected: 'disconnected', error: 'error', tickPrice: 'tickPrice', marketDataType: 'marketDataType' };
+    const EventName = { connected: 'connected', disconnected: 'disconnected', error: 'error', tickPrice: 'tickPrice', marketDataType: 'marketDataType', historicalData: 'historicalData', historicalDataUpdate: 'historicalDataUpdate' };
     class IBApi extends EventEmitter {
-      constructor() { super(); ib.api = this; ib.subs.clear(); }
+      constructor() { super(); ib.api = this; ib.subs.clear(); ib.barReqs.clear(); }
       connect() { queueMicrotask(() => this.emit('connected')); }
       disconnect() {}
       reqMktData(reqId, contract) {
@@ -156,10 +156,24 @@ class FakeIB {
         queueMicrotask(() => this.emit('marketDataType', reqId, 1)); // 1 = live data
       }
       cancelMktData(reqId) { ib.subs.delete(reqId); }
+      reqHistoricalData(reqId, contract, ...args) {
+        ib.barReqs.set(reqId, { symbol: contract.symbol, contract, args });
+        queueMicrotask(() => {
+          if (ib.barsFail) { this.emit('error', new Error(ib.barsFail.message), ib.barsFail.code, reqId); return; }
+          for (const b of ib.barHistory) this.emit('historicalData', reqId, String(b.t / 1000), b.o, b.h, b.l, b.c, b.v);
+          this.emit('historicalData', reqId, 'finished-x-y', -1, -1, -1, -1, -1);
+        });
+      }
+      cancelHistoricalData(reqId) { ib.barReqs.delete(reqId); }
       placeOrder() { ib.orderCalls.push('placeOrder'); throw new Error('orders must never go through IB'); }
       placeNewOrder() { ib.orderCalls.push('placeNewOrder'); throw new Error('orders must never go through IB'); }
     }
-    return { IBApi, EventName, SecType: { OPT: 'OPT' } };
+    return { IBApi, EventName, SecType: { OPT: 'OPT', STK: 'STK' } };
+  }
+
+  // One update of the ETF's forming 1-minute bar.
+  bar(b, symbol = 'SPY') {
+    for (const [reqId, r] of [...this.barReqs]) if (r.symbol === symbol) this.api.emit('historicalDataUpdate', reqId, String(b.t / 1000), b.o, b.h, b.l, b.c, b.v);
   }
 
   bid(price) { for (const reqId of [...this.subs.keys()]) this.api.emit('tickPrice', reqId, 1, price); }
@@ -284,7 +298,11 @@ class Harness {
     await settle();
     mock.timers.reset();
     console.log = this.consoleLog;
-    fs.rmSync(this.dataDir, { recursive: true, force: true });
+    // A late recorder write can land while the folder is being emptied.
+    for (let tries = 0; ; tries++) {
+      try { fs.rmSync(this.dataDir, { recursive: true, force: true }); break; }
+      catch (e) { if (e.code !== 'ENOTEMPTY' || tries >= 20) throw e; await settle(); }
+    }
   }
 }
 

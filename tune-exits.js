@@ -19,14 +19,18 @@
 const fs = require('fs');
 const path = require('path');
 const https = require('https');
-const { trailGiveback } = require('./exit-logic');
+const { trailGiveback, timeStopHit } = require('./exit-logic');
 const { forceExitMinutesFor } = require('./market-hours');
+const { BAR_MS, sessionBars, vwapSeries, isBullish, toMs, entryIndex, spotStopLevel, beyond, wrongSide } = require('./underlying');
 
 const FORCE_EXIT_MINUTES = 15 * 60 + 50; // 15:50 ET
 const CURRENT = { stopPct: 0.25, armPct: 0.30, givebackPp: 0.15, gainPct: 0, hardTpPct: null };
 // Scaled-trail candidates: current rules, but give back this share of the
 // peak gain once that exceeds the flat 15pp (TRAIL_GIVEBACK_GAIN_PCT).
 const GAIN_PCTS = [0.25, 0.33, 0.50];
+// Time-stop candidates: current rules, plus selling a trade that is not in
+// profit this many minutes after entry (TIME_STOP_MINUTES).
+const TIME_STOPS = [10, 20, 30, 45];
 const GRID = {
   stopPct: [0.15, 0.20, 0.25, 0.30, 0.35, 0.40, 0.50],
   armPct: [0.20, 0.30, 0.40, 0.50, 0.60],
@@ -91,6 +95,9 @@ function simulateSignal(signal, ticks, params) {
     } else {
       peakBid = peakBid == null ? tick.bid : Math.max(peakBid, tick.bid);
     }
+    if (timeStopHit({ heldMs: tick.t - sigMs, bid: tick.bid, fill: entry, trailArmed: armed, minutes: p.timeStopMin })) {
+      return { exitPrice: tick.bid, exitTime: tick.t, reason: 'time-stop', pnl: round2((tick.bid - entry) * 100), peakBid };
+    }
   }
   if (!last) return null;
   return { exitPrice: last.bid, exitTime: last.t, reason: 'end-of-data', pnl: round2((last.bid - entry) * 100), peakBid };
@@ -142,12 +149,12 @@ function applySequencing(items) {
 function paramLabel(p) {
   return p.hardTpPct != null
     ? `stop${Math.round(p.stopPct * 100)}/hardTP+${Math.round(p.hardTpPct * 100)}`
-    : `stop${Math.round(p.stopPct * 100)}/arm+${Math.round(p.armPct * 100)}/gb${Math.round(p.givebackPp * 100)}pp${p.gainPct > 0 ? `|${Math.round(p.gainPct * 100)}%gain` : ''}`;
+    : `stop${Math.round(p.stopPct * 100)}/arm+${Math.round(p.armPct * 100)}/gb${Math.round(p.givebackPp * 100)}pp${p.gainPct > 0 ? `|${Math.round(p.gainPct * 100)}%gain` : ''}${p.timeStopMin > 0 ? `|${p.timeStopMin}m` : ''}`;
 }
 function isCurrent(p) {
   return p.hardTpPct == null && p.stopPct === CURRENT.stopPct
     && p.armPct === CURRENT.armPct && p.givebackPp === CURRENT.givebackPp
-    && !(p.gainPct > 0);
+    && !(p.gainPct > 0) && !(p.timeStopMin > 0);
 }
 
 function gridParams() {
@@ -157,6 +164,7 @@ function gridParams() {
       for (const givebackPp of GRID.givebackPp)
         out.push({ stopPct, armPct, givebackPp, hardTpPct: null });
   for (const gainPct of GAIN_PCTS) out.push({ ...CURRENT, gainPct });
+  for (const timeStopMin of TIME_STOPS) out.push({ ...CURRENT, timeStopMin });
   for (const stopPct of GRID.stopPct)
     for (const hardTpPct of GRID.hardTpPct)
       out.push({ stopPct, armPct: null, givebackPp: null, hardTpPct });
@@ -687,46 +695,22 @@ const UNDERLYING_VARIANTS = [
   { id: 'spot-stop-30bp', kind: 'spot', bp: 30 },
   { id: 'vwap-break', kind: 'vwap' },
 ];
-function sessionBars(bars) {
-  return (bars || []).filter(b => {
-    const m = etMinutes(new Date(b.t));
-    return m >= 570 && m < 960 && b.c > 0;
-  }).sort((a, b) => a.t - b.t);
-}
 function underlyingTrigger(signal, bars, variant) {
   const bs = sessionBars(bars);
-  const sigMs = typeof signal.signalTime === 'number'
-    ? signal.signalTime : new Date(signal.signalTime).getTime();
-  // Entry spot: close of last 1m bar completed before the signal.
-  let entryIdx = -1;
-  for (let i = 0; i < bs.length; i++) if (bs[i].t + 60000 <= sigMs) entryIdx = i;
+  const entryIdx = entryIndex(bs, toMs(signal.signalTime));
   if (entryIdx < 0) return null;
   const entrySpot = bs[entryIdx].c;
-  const bullish = signal.dir === 'LONG' || signal.cp === 'CALL';
-  // Session VWAP through each bar (typical price x volume).
-  let pv = 0; let vol = 0; const vwap = [];
-  for (const b of bs) {
-    const v = b.v > 0 ? b.v : 0;
-    pv += ((b.h + b.l + b.c) / 3) * v; vol += v;
-    vwap.push(vol > 0 ? pv / vol : null);
+  const bullish = isBullish(signal);
+  const vwap = variant.kind === 'vwap' ? vwapSeries(bs) : null;
+  if (vwap) {
+    if (vwap[entryIdx] == null) return null;
+    if (wrongSide(entrySpot, vwap[entryIdx], bullish)) return { inapplicable: true, entrySpot };
   }
-  if (variant.kind === 'vwap') {
-    const entryVwap = vwap[entryIdx];
-    if (entryVwap == null) return null;
-    const rightSide = bullish ? entrySpot >= entryVwap : entrySpot <= entryVwap;
-    if (!rightSide) return { inapplicable: true, entrySpot };
-  }
+  const stopLevel = variant.kind === 'spot' ? spotStopLevel(entrySpot, bullish, variant.bp) : null;
   for (let i = entryIdx + 1; i < bs.length; i++) {
-    const b = bs[i];
-    let hit = false;
-    if (variant.kind === 'spot') {
-      hit = bullish
-        ? b.c <= entrySpot * (1 - variant.bp / 10000)
-        : b.c >= entrySpot * (1 + variant.bp / 10000);
-    } else if (vwap[i] != null) {
-      hit = bullish ? b.c < vwap[i] : b.c > vwap[i];
-    }
-    if (hit) return { triggerTime: b.t + 60000, entrySpot, triggerSpot: b.c };
+    const hit = vwap ? vwap[i] != null && wrongSide(bs[i].c, vwap[i], bullish)
+      : beyond(bs[i].c, stopLevel, bullish);
+    if (hit) return { triggerTime: bs[i].t + BAR_MS, entrySpot, triggerSpot: bs[i].c };
   }
   return { entrySpot };
 }
@@ -979,7 +963,7 @@ async function main(argv) {
     sensitivity = cur0 ? cur0.summary : null;
   }
   const variants = rows.length ? entryVariantReport(data.entries, rows[0].params) : [];
-  const bestTrailing = rows.find(r => r.params.hardTpPct == null);
+  const bestTrailing = rows.find(r => r.params.hardTpPct == null && !r.params.timeStopMin); // scale-out has no time stop
   const scaleOut = rows.length
     ? scaleOutReport(data.entries, bestTrailing ? bestTrailing.params : null, opts) : [];
   const filters = rows.length ? filterReports(data.entries, opts) : null;

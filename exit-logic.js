@@ -11,6 +11,8 @@ const { forceExitMinutesFor } = require('./market-hours');
  *                 (giveback in percentage points of entry premium) [0.15]
  *                 TRAIL_GIVEBACK_GAIN_PCT > 0 widens it for big winners to
  *                 that share of the peak gain, if larger             [0 = off]
+ *  - Time stop:   TIME_STOP_MINUTES after the fill, bid <= fill while the
+ *                 trail has not armed (theta is losing the trade) [0 = off]
  *  - Force exit:  at/after FORCE_EXIT_ET (default 15:50 ET) on the
  *                 position's day, or any time after that day. Moves
  *                 earlier on early-close days (15:50 -> 12:50). Force exit
@@ -44,6 +46,7 @@ const DEFAULTS = {
   trailArmPct: 0.30,
   trailGivebackPct: 0.15,
   trailGivebackGainPct: 0,
+  timeStopMinutes: 0,
   forceExitMinutes: 15 * 60 + 50,
   staleMs: 10000,
 };
@@ -55,10 +58,16 @@ function trailGiveback(fill, peakBid, givebackPct, gainPct) {
   return Math.max(givebackPct * fill, (gainPct || 0) * (peakBid - fill));
 }
 
+// A trade held this long must be in profit; once the trail has armed, the
+// trail decides instead.
+function timeStopHit({ heldMs, bid, fill, trailArmed, minutes }) {
+  return minutes > 0 && !trailArmed && heldMs >= minutes * 60000 && bid <= fill + 1e-9;
+}
+
 /*
  * pos: { fillPrice|entry, peakBid, trailArmed, day, lastBidAt(ms epoch),
- *        dataType }
- * Returns { exit: null|'stop'|'trail'|'force-exit', arm: bool,
+ *        dataType, fillConfirmedAt }
+ * Returns { exit: null|'stop'|'trail'|'time-stop'|'force-exit', arm: bool,
  *           peakBid, trailArmed, badData: bool }
  * Caller persists peakBid/trailArmed from the result.
  */
@@ -85,7 +94,9 @@ function decideExit(pos, bid, now, cfg) {
     peakBid = peakBid == null ? bid : Math.max(peakBid, bid);
     if (bid <= peakBid - trailGiveback(fill, peakBid, c.trailGivebackPct, c.trailGivebackGainPct) + 1e-9) return out('trail', false);
   }
+  const heldMs = pos.fillConfirmedAt ? now.getTime() - new Date(pos.fillConfirmedAt).getTime() : 0;
+  if (timeStopHit({ heldMs, bid, fill, trailArmed, minutes: c.timeStopMinutes })) return out('time-stop', false);
   return out(null, false);
 }
 
-module.exports = { decideExit, trailGiveback, etMinutes, dayKey, parseForceExitEt, DEFAULTS };
+module.exports = { decideExit, trailGiveback, timeStopHit, etMinutes, dayKey, parseForceExitEt, DEFAULTS };

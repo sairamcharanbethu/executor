@@ -25,19 +25,39 @@ with live auto-exits driven by IB Gateway OPRA bid ticks.
   (default 20) before the forced sale, so 15:30 ET with the default
   15:50 force-exit. Later signals are skipped but still recorded for
   research until 16:00 ET. Applies to live and shadow entries.
-- Exits (market sells, on live OPRA bid only — stale/delayed/bad
-  data never triggers stop/trail): stop -25% from fill, trailing
-  take-profit arms at +30% and exits on 15pp giveback from peak,
-  force-exit 15:50 ET (12:50 on 13:00 early-close days,
-  `market-hours.js`). Exit claims are single-fire; holdings are
-  re-checked before selling so a manual exit is never double-sold.
-- `TRAIL_GIVEBACK_GAIN_PCT` (default 0, off) widens the trail for big
-  winners to a share of the peak gain. `tune-exits.js` scores it
-  against the current rule.
+- Exits: see the exit plan below. All are market sells. Exit claims are
+  single-fire; holdings are re-checked before selling so a manual exit
+  is never double-sold.
 - A signal whose bid is already at the stop for a fill at the ask is
   skipped: it would be stopped out by the spread alone.
 - IB is read-only market data (`ibfeed.js`); orders never go
   through IB.
+
+## Exit plan
+
+The Discord alert only says when to enter. For each live trade the
+executor sells at whichever of these happens first:
+
+| When | Rule | Status | Setting |
+|---|---|---|---|
+| The trade is losing | Option bid is 25% below the fill | On | `STOP_PCT=0.25` |
+| The idea is wrong | The ETF closes a 1-minute bar this far against the entry (15 = 0.15%) | Off | `UNDERLYING_STOP_BP=0` |
+| The idea is wrong | The ETF closes a 1-minute bar through VWAP the wrong way, if the trade started on the right side | Off | `UNDERLYING_VWAP_EXIT=0` |
+| The trade is winning | After the bid reaches +30%, it falls back 15 points of the fill price from its peak | On | `TRAIL_ARM_PCT=0.30`, `TRAIL_GIVEBACK_PCT=0.15` |
+| The trade won big | Lets the trail give back a share of the peak gain instead, when that is wider | Off | `TRAIL_GIVEBACK_GAIN_PCT=0` |
+| The trade is going nowhere | This many minutes after the fill the bid is not above the fill, and the trail has not started | Off | `TIME_STOP_MINUTES=0` |
+| The day is ending | 15:50 ET, or 12:50 on 13:00 early closes (`market-hours.js`) | On | `FORCE_EXIT_ET=15:50` |
+
+**None of these numbers is proven yet**, including the ones that are on.
+`tune-exits.js` compares the alternatives on recorded signals; the rules
+that are off stay off until that evidence supports a value.
+
+Price data: option rules need a live OPRA bid, and stale, delayed or bad
+quotes never trigger them. ETF rules use IB 1-minute bars, so the IB
+login needs live SPY/IWM stock data. If bars are missing or stale, those
+rules go quiet and alert while the others keep running. The end-of-day
+sale needs no price at all. Simulated (shadow) trades still use the older
+-25% / +60% rules, not this plan.
 
 ## Shadow research (never gates live trading)
 
@@ -46,7 +66,7 @@ bid/ask paths) and tagged for offline analysis: ZeroGEX gamma
 context (`gamma.js`) and session context — Asia-range-wide vs
 trailing 20-day median + London-direction-agree (`session.js`).
 `tune-exits.js` runs nightly over the recordings: exit-parameter
-grid, entry-price variants, scale-out variants, spread/time/
+grid, time stops (10/20/30/45 min), entry-price variants, scale-out variants, spread/time/
 ticker/gamma/session filters, daily-loss sequencing, and an
 underlying-level exit test (spot-stop 10/15/20/30bp + VWAP break).
 Nothing from shadow goes live without explicit approval after
@@ -59,6 +79,7 @@ npm install
 node test-exit.js   # unit tests, no deps beyond dev
 node test-live-gate.js   # live-entry gate, against a fake broker
 node test-entry-cutoff.js   # entry cutoff, broker and clock stubbed
+node test-exit-plan.js   # ETF and time-stop exits, brokers mocked
 node executor.js    # shadow unless env enables live (see .env.example)
 node tune-exits.js /path/to/data --sequencing
 ```

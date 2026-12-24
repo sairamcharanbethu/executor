@@ -145,6 +145,20 @@ check('scaled trail: off by default, never tighter, wider for big winners', () =
   assert.strictEqual(r.peakBid, 8.00); // tuner rides the same dip
 });
 
+check('time stop: off by default; sells a trade not in profit, never a trailing one', () => {
+  const held = (min) => ({ ...base(), fillConfirmedAt: new Date(T(11).getTime() - min * 60000).toISOString() });
+  const cfg = { timeStopMinutes: 20 };
+  assert.strictEqual(decideExit(held(300), 2.00, T(11)).exit, null);
+  assert.strictEqual(decideExit(held(19), 2.00, T(11), cfg).exit, null);
+  assert.strictEqual(decideExit(held(20), 2.00, T(11), cfg).exit, 'time-stop');
+  assert.strictEqual(decideExit(held(20), 2.01, T(11), cfg).exit, null);
+  assert.strictEqual(decideExit({ ...held(20), trailArmed: true, peakBid: 2.1 }, 2.00, T(11), cfg).exit, null);
+  assert.strictEqual(decideExit({ ...held(20), dataType: 3 }, 2.00, T(11), cfg).exit, null);
+  assert.strictEqual(decideExit(base(), 2.00, T(11), cfg).exit, null); // fill time unknown
+  const r = simulateSignal(sig, tickPath([[0, 2.10], [19, 2.00], [21, 2.02], [30, 3.50]]), { timeStopMin: 20 });
+  assert.strictEqual(r.reason, 'time-stop'); assert.strictEqual(r.exitPrice, 2.02);
+});
+
 check('spreadHitsStop: only when the bid already sits at the stop', () => {
   assert.strictEqual(spreadHitsStop({ bid: 0.75, ask: 1.00, stopPct: 0.25 }), true);
   assert.strictEqual(spreadHitsStop({ bid: 0.76, ask: 1.00, stopPct: 0.25 }), false);
@@ -412,7 +426,7 @@ check('tuning grid: ranked, current highlighted, by-ticker present', () => {
     ticks: tickPath([[0, 2.10], [1, 2.90], [2, 3.30], [3, 2.90]]),
   }));
   const rows = runGrid(entries, {});
-  assert.strictEqual(rows.length, 7 * 5 * 4 + 7 + 3);
+  assert.strictEqual(rows.length, 7 * 5 * 4 + 7 + 3 + 4);
   assert.ok(rows[0].summary.totalPnl >= rows[rows.length - 1].summary.totalPnl);
   const cur = rows.find(r => r.current);
   assert.ok(cur && cur.byTicker.SPY && cur.byTicker.IWM);
