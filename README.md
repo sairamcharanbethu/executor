@@ -60,3 +60,6 @@ node tune-exits.js /path/to/data --sequencing
 
 Docker: `docker build -t signal-executor .` (see `Dockerfile`).
 Dashboard/health on `PORT` (default 8080): `/health`, `/status`.
+
+`npm test` runs every `test-*.js` file. The order flow tests use mocked
+brokers and need no install, keys or network.
