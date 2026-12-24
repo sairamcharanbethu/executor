@@ -239,6 +239,20 @@ function signalSanity(sig) {
   return null;
 }
 
+// True when the quoted bid is already at/below the stop for a fill at the
+// ask: the stop would fire on the first tick with no move in the option.
+function spreadHitsStop({ bid, ask, stopPct }) {
+  return bid <= ask * (1 - stopPct) + 1e-9;
+}
+
+// Drop orders already accounted for by a closed position. Without this, a
+// same-day re-entry of a contract sees the earlier trade's filled sell and
+// reconciliation watches forever instead of retrying a failed exit.
+function excludeClosedOrders(orders, closedIds) {
+  const closed = new Set((closedIds || []).map(String));
+  return (orders || []).filter(o => o.id == null || !closed.has(String(o.id)));
+}
+
 // Does a SnapTrade order record reference this OCC contract?
 function orderMatchesOcc(order, occ) {
   if (!order || typeof order !== 'object') return false;
@@ -375,4 +389,4 @@ function formatEt(mins) {
   return `${String(Math.floor(mins / 60)).padStart(2, '0')}:${String(mins % 60).padStart(2, '0')}`;
 }
 
-module.exports = { DEFAULT_ENTRY_CUTOFF_MINUTES, parseEntryCutoffMinutes, entryCutoffEt, formatEt, classifyOrderStatus, filledQty, guardExitFillPrice, signalSanity, STRIKE_RAILS, orderMatchesOcc, bootEntryDecision, exitUnknownDecision, createExitClaims, exitManageDecision, runConcurrent, canonicalOcc, positionHeld, guardFillPrice, isStaleSignal, createMutex, rememberId, parseAllowlist, authorAllowed, SIGNAL_RE, MAX_SIGNAL_CONTENT, parseSignal, looksLikeSignal, tailEventLines, fastPollDelay, isRateLimitError };
+module.exports = { DEFAULT_ENTRY_CUTOFF_MINUTES, parseEntryCutoffMinutes, entryCutoffEt, formatEt, classifyOrderStatus, filledQty, guardExitFillPrice, signalSanity, spreadHitsStop, excludeClosedOrders, STRIKE_RAILS, orderMatchesOcc, bootEntryDecision, exitUnknownDecision, createExitClaims, exitManageDecision, runConcurrent, canonicalOcc, positionHeld, guardFillPrice, isStaleSignal, createMutex, rememberId, parseAllowlist, authorAllowed, SIGNAL_RE, MAX_SIGNAL_CONTENT, parseSignal, looksLikeSignal, tailEventLines, fastPollDelay, isRateLimitError };
