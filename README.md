@@ -17,8 +17,14 @@ with live auto-exits driven by IB Gateway OPRA bid ticks.
 - Exits (market sells, on live OPRA bid only — stale/delayed/bad
   data never triggers stop/trail): stop -25% from fill, trailing
   take-profit arms at +30% and exits on 15pp giveback from peak,
-  force-exit 15:50 ET. Exit claims are single-fire; holdings are
+  force-exit 15:50 ET (12:50 on 13:00 early-close days,
+  `market-hours.js`). Exit claims are single-fire; holdings are
   re-checked before selling so a manual exit is never double-sold.
+- `TRAIL_GIVEBACK_GAIN_PCT` (default 0, off) widens the trail for big
+  winners to a share of the peak gain. `tune-exits.js` scores it
+  against the current rule.
+- A signal whose bid is already at the stop for a fill at the ask is
+  skipped: it would be stopped out by the spread alone.
 - IB is read-only market data (`ibfeed.js`); orders never go
   through IB.
 

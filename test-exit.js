@@ -1,14 +1,18 @@
 'use strict';
 /* Unit tests for exit-logic.js. Run: node test-exit.js (no deps). */
 const assert = require('assert');
-const { decideExit, parseForceExitEt } = require('./exit-logic');
+const { decideExit, trailGiveback, parseForceExitEt } = require('./exit-logic');
+const { isEarlyClose, forceExitMinutesFor } = require('./market-hours');
 const { BidPathRecorder } = require('./recorder');
 const { simulateSignal, simulateScaleOut, scaleOutReport, summarize, applySequencing, runGrid, resolveEntry, entryVariantReport, ENTRY_VARIANTS } = require('./tune-exits');
-const { canonicalOcc, positionHeld, guardFillPrice, guardExitFillPrice, classifyOrderStatus, filledQty, signalSanity, orderMatchesOcc, bootEntryDecision, exitUnknownDecision, createExitClaims, exitManageDecision, runConcurrent, isStaleSignal, createMutex, rememberId, parseAllowlist, authorAllowed, parseSignal, looksLikeSignal, tailEventLines, fastPollDelay, isRateLimitError } = require('./guards');
+const { canonicalOcc, positionHeld, guardFillPrice, guardExitFillPrice, classifyOrderStatus, filledQty, signalSanity, spreadHitsStop, excludeClosedOrders, orderMatchesOcc, bootEntryDecision, exitUnknownDecision, createExitClaims, exitManageDecision, runConcurrent, isStaleSignal, createMutex, rememberId, parseAllowlist, authorAllowed, parseSignal, looksLikeSignal, tailEventLines, fastPollDelay, isRateLimitError } = require('./guards');
 
 // Monday Dec 21, 2026, 11:00 ET (EST = UTC-5 in December).
 const T = (hh, mm) => new Date(Date.UTC(2026, 11, 21, hh + 5, mm || 0));
 const base = () => ({ fillPrice: 2.00, peakBid: null, trailArmed: false, day: '2026-12-21', lastBidAt: T(11).getTime(), dataType: 1 });
+
+const tickPath = (rows) => rows.map(([min, bid, ask]) => ({ t: T(10).getTime() + min * 60000, bid, ask: ask != null ? ask : null, etMinutes: 600 + min }));
+const sig = { signalTime: T(10).toISOString(), signalBid: 1.95, signalAsk: 2.05, day: '2026-12-21', dir: 'LONG', ticker: 'SPY' };
 
 let n = 0;
 function check(name, fn) { fn(); n++; console.log(`ok ${n} - ${name}`); }
@@ -108,6 +112,52 @@ check('custom cfg respected', () => {
   assert.strictEqual(decideExit(base(), 3.00, T(11), cfg).trailArmed, true);
   const p = { ...base(), lastBidAt: T(15, 45).getTime() };
   assert.strictEqual(decideExit(p, 2.10, T(15, 45), cfg).exit, 'force-exit');
+});
+
+check('early closes: NYSE 2026-2028 calendar, plus extra dates', () => {
+  const hits = [];
+  for (let t = Date.UTC(2026, 0, 1); t < Date.UTC(2029, 0, 1); t += 86400000) {
+    const day = new Date(t).toISOString().slice(0, 10);
+    if (isEarlyClose(day, '')) hits.push(day);
+  }
+  assert.deepStrictEqual(hits, ['2026-11-27', '2026-12-24', '2027-11-26', '2028-07-03', '2028-11-24']);
+  assert.strictEqual(isEarlyClose('2026-12-23', '2026-01-05, 2026-12-23'), true);
+  assert.strictEqual(forceExitMinutesFor('2026-12-24', 950), 770);
+  assert.strictEqual(forceExitMinutesFor('2026-12-23', 950), 950);
+  assert.strictEqual(forceExitMinutesFor('2026-12-24', 770), 770); // set by hand
+});
+
+check('force-exit moves to 12:50 ET on an early-close day', () => {
+  const at = (h, m) => new Date(Date.UTC(2026, 11, 24, h + 5, m));
+  const pos = (t) => ({ ...base(), day: '2026-12-24', lastBidAt: t.getTime() });
+  assert.strictEqual(decideExit(pos(at(12, 49)), 2.10, at(12, 49)).exit, null);
+  assert.strictEqual(decideExit(pos(at(12, 50)), 2.10, at(12, 50)).exit, 'force-exit');
+});
+
+check('scaled trail: off by default, never tighter, wider for big winners', () => {
+  const pos = { ...base(), trailArmed: true, peakBid: 6.00 }; // +200%
+  assert.strictEqual(decideExit(pos, 5.70, T(11)).exit, 'trail'); // flat 0.30
+  const cfg = { trailGivebackGainPct: 0.25 }; // 25% of $4.00 gain = $1.00
+  assert.strictEqual(decideExit(pos, 5.01, T(11), cfg).exit, null);
+  assert.strictEqual(decideExit(pos, 5.00, T(11), cfg).exit, 'trail');
+  assert.ok(Math.abs(trailGiveback(2, 2.6, 0.15, 0.25) - 0.30) < 1e-9);
+  const r = simulateSignal(sig, tickPath([[0, 2.10], [1, 6.24], [2, 5.90], [3, 8.00], [4, 2.90]]), { gainPct: 0.25 });
+  assert.strictEqual(r.peakBid, 8.00); // tuner rides the same dip
+});
+
+check('spreadHitsStop: only when the bid already sits at the stop', () => {
+  assert.strictEqual(spreadHitsStop({ bid: 0.75, ask: 1.00, stopPct: 0.25 }), true);
+  assert.strictEqual(spreadHitsStop({ bid: 0.76, ask: 1.00, stopPct: 0.25 }), false);
+});
+
+check('re-entry: earlier trade\'s filled sell no longer blocks an exit retry', () => {
+  const old = { id: 'sell-1', cls: 'filled' };
+  const decide = (orders) => exitUnknownDecision({ held: true, seenHeld: true, orders, lookupOk: true, ageMs: 61000 });
+  assert.strictEqual(decide([old]), 'watch');
+  assert.strictEqual(decide(excludeClosedOrders([old], ['sell-1'])), 'replace');
+  const working = { id: 'sell-2', cls: 'working' };
+  assert.strictEqual(decide(excludeClosedOrders([old, working], ['sell-1'])), 'adopt-order');
+  assert.deepStrictEqual(excludeClosedOrders([{ id: null }], ['sell-1']), [{ id: null }]);
 });
 
 check('parseForceExitEt', () => {
@@ -325,8 +375,6 @@ check('recorder: sweep after 15:55 ET unsubscribes, protected left alone', () =>
   assert.strictEqual(r.wantsTicks('IWM261221C00250000'), false);
 });
 
-const tickPath = (rows) => rows.map(([min, bid, ask]) => ({ t: T(10).getTime() + min * 60000, bid, ask: ask != null ? ask : null, etMinutes: 600 + min }));
-const sig = { signalTime: T(10).toISOString(), signalBid: 1.95, signalAsk: 2.05, day: '2026-12-21', dir: 'LONG', ticker: 'SPY' };
 
 check('tuning sim: stop, trail, hard-TP, force-exit on synthetic paths', () => {
   // entry 2.08; stop 1.56
@@ -364,7 +412,7 @@ check('tuning grid: ranked, current highlighted, by-ticker present', () => {
     ticks: tickPath([[0, 2.10], [1, 2.90], [2, 3.30], [3, 2.90]]),
   }));
   const rows = runGrid(entries, {});
-  assert.strictEqual(rows.length, 7 * 5 * 4 + 7);
+  assert.strictEqual(rows.length, 7 * 5 * 4 + 7 + 3);
   assert.ok(rows[0].summary.totalPnl >= rows[rows.length - 1].summary.totalPnl);
   const cur = rows.find(r => r.current);
   assert.ok(cur && cur.byTicker.SPY && cur.byTicker.IWM);
