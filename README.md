@@ -58,8 +58,8 @@ recorded evidence.
 ```sh
 npm install
 node test-exit.js   # unit tests, no deps beyond dev
-node test-entry-cutoff.js   # entry cutoff, broker and clock stubbed
 node test-live-gate.js   # live-entry gate, against a fake broker
+node test-entry-cutoff.js   # entry cutoff, broker and clock stubbed
 node executor.js    # shadow unless env enables live (see .env.example)
 node tune-exits.js /path/to/data --sequencing
 ```

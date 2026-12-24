@@ -26,8 +26,8 @@
  * Env:
  *  PORT, DATA_DIR, TICKERS, MAX_OPEN, POLL_SECONDS
  *  STOP_PCT, TP_PCT (shadow only), TRAIL_ARM_PCT, TRAIL_GIVEBACK_PCT,
- *  TRAIL_GIVEBACK_GAIN_PCT, FORCE_EXIT_ET, EARLY_CLOSE_DATES,
- *  ENTRY_CUTOFF_MINUTES (before the forced sale), IB_HOST, IB_PORT, IB_CLIENT_ID
+ *  TRAIL_GIVEBACK_GAIN_PCT, FORCE_EXIT_ET, ENTRY_CUTOFF_MINUTES, EARLY_CLOSE_DATES,
+ *  IB_HOST, IB_PORT, IB_CLIENT_ID
  *  LIVE_TRADING, ENTRY_ONLY, LIVE_INCLUDE_PRE10, MAX_PREMIUM_USD,
  *  SIGNAL_AUTHOR_ALLOWLIST (required for live), SNAPTRADE_* (see live.js)
  */
@@ -43,7 +43,7 @@ const { HTML: DASHBOARD_HTML } = require('./dashboard');
 const { BidPathRecorder } = require('./recorder');
 const { logGamma } = require('./gamma');
 const { logSession } = require('./session');
-const { positionHeld, guardFillPrice, guardExitFillPrice, classifyOrderStatus, filledQty, signalSanity, spreadHitsStop, excludeClosedOrders, orderMatchesOcc, bootEntryDecision, exitUnknownDecision, createExitClaims, exitManageDecision, runConcurrent, isStaleSignal, createMutex, rememberId, parseAllowlist, authorAllowed, parseSignal, looksLikeSignal, MAX_SIGNAL_CONTENT, tailEventLines, fastPollDelay, isRateLimitError, parseEntryCutoffMinutes, entryCutoffEt } = require('./guards');
+const { positionHeld, guardFillPrice, guardExitFillPrice, classifyOrderStatus, filledQty, signalSanity, spreadHitsStop, excludeClosedOrders, orderMatchesOcc, bootEntryDecision, exitUnknownDecision, createExitClaims, exitManageDecision, runConcurrent, isStaleSignal, createMutex, rememberId, parseAllowlist, authorAllowed, parseSignal, looksLikeSignal, MAX_SIGNAL_CONTENT, tailEventLines, fastPollDelay, isRateLimitError, parseEntryCutoffMinutes, entryCutoffEt, formatEt } = require('./guards');
 const crypto = require('crypto');
 const STARTED_AT = Date.now();
 const killSwitchOn = () => fs.existsSync(path.join(DATA_DIR, 'KILL'));
@@ -149,11 +149,11 @@ function inTradingWindow(date) {
   const mins = etMinutes(date);
   return mins >= 570 && mins < 960;
 }
-// Entries stop ENTRY_CUTOFF_MINUTES before that day's forced sale: 15:30 ET
-// by default, 12:30 ET on early-close days. Exits are unaffected.
-const entryCutoffFor = (day) => entryCutoffEt(forceExitFor(day), ENTRY_CUTOFF_MINUTES);
+// Entries stop ENTRY_CUTOFF_MINUTES before the forced sale (default 15:30 ET
+// against a 15:50 force-exit). Exits are unaffected.
+const entryCutoff = (day) => entryCutoffEt(forceExitFor(day), ENTRY_CUTOFF_MINUTES);
 function inEntryWindow(date) {
-  return inTradingWindow(date) && etMinutes(date) < entryCutoffFor(dayKey(date));
+  return inTradingWindow(date) && etMinutes(date) < entryCutoff(dayKey(date));
 }
 function dayStats(key) {
   if (!state.days[key]) state.days[key] = { losses: 0, wins: 0, dirLosses: {}, taken: 0, skipped: 0, pnl: 0 };
@@ -274,7 +274,7 @@ async function handleSignal(msg) {
   };
   if (isStaleSignal(signalTime, new Date(), 120000)) return skip(signalTime.getTime() - Date.now() > 5000 ? 'future-dated signal' : 'stale signal (>120s old)');
   if (!inTradingWindow(signalTime) || !inTradingWindow(new Date())) return skip('outside trading window (Mon-Fri 09:30-16:00 ET)');
-  if (!inEntryWindow(signalTime) || !inEntryWindow(new Date())) return skip(`past entry cutoff (${hhmm(entryCutoffFor(key))} ET, ${ENTRY_CUTOFF_MINUTES}m before force-exit)`);
+  if (!inEntryWindow(signalTime) || !inEntryWindow(new Date())) return skip(`past entry cutoff (${formatEt(entryCutoff(dayKey(signalTime)))} ET, ${ENTRY_CUTOFF_MINUTES}m before force-exit)`);
   if (ticker === 'SPX') return skip('SPX blocked');
   if (state.open.some(p => p.occ === occ)) return skip('already open in this contract (no adds)');
   if (state.open.length >= MAX_OPEN) return skip(`max open positions (${MAX_OPEN})`);
@@ -1140,7 +1140,7 @@ function apiStatus() {
       trailGivebackPct: EXIT_CFG.trailGivebackPct,
       trailGivebackGainPct: EXIT_CFG.trailGivebackGainPct,
       forceExitEt: hhmm(forceExitFor(dayKey(new Date()))),
-      tradingWindow: `Mon-Fri 09:30-${hhmm(entryCutoffFor(dayKey(new Date())))} ET`, inWindow: inEntryWindow(new Date()),
+      tradingWindow: `Mon-Fri 09:30-${formatEt(entryCutoff(dayKey(new Date())))} ET`, inWindow: inEntryWindow(new Date()),
     },
     today: { taken: today.taken, skipped: today.skipped, wins: today.wins, losses: today.losses, pnl: today.pnl || 0 },
     open: state.open.map(p => {
