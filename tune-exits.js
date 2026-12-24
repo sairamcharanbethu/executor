@@ -19,9 +19,14 @@
 const fs = require('fs');
 const path = require('path');
 const https = require('https');
+const { trailGiveback } = require('./exit-logic');
+const { forceExitMinutesFor } = require('./market-hours');
 
 const FORCE_EXIT_MINUTES = 15 * 60 + 50; // 15:50 ET
-const CURRENT = { stopPct: 0.25, armPct: 0.30, givebackPp: 0.15, hardTpPct: null };
+const CURRENT = { stopPct: 0.25, armPct: 0.30, givebackPp: 0.15, gainPct: 0, hardTpPct: null };
+// Scaled-trail candidates: current rules, but give back this share of the
+// peak gain once that exceeds the flat 15pp (TRAIL_GIVEBACK_GAIN_PCT).
+const GAIN_PCTS = [0.25, 0.33, 0.50];
 const GRID = {
   stopPct: [0.15, 0.20, 0.25, 0.30, 0.35, 0.40, 0.50],
   armPct: [0.20, 0.30, 0.40, 0.50, 0.60],
@@ -60,12 +65,13 @@ function simulateSignal(signal, ticks, params) {
   let peakBid = null;
   let armed = false;
   let last = null;
+  const forceMins = forceExitMinutesFor(signal.day, FORCE_EXIT_MINUTES);
   for (const tick of ticks) {
     if (tick.t < sigMs) continue;
     if (!(tick.bid > 0)) continue;
     last = tick;
     const mins = tick.etMinutes != null ? tick.etMinutes : etMinutes(new Date(tick.t));
-    if (mins >= FORCE_EXIT_MINUTES) {
+    if (mins >= forceMins) {
       return { exitPrice: tick.bid, exitTime: tick.t, reason: 'force-exit', pnl: round2((tick.bid - entry) * 100), peakBid };
     }
     if (tick.bid <= entry * (1 - p.stopPct) + 1e-9) {
@@ -78,7 +84,7 @@ function simulateSignal(signal, ticks, params) {
       if (!armed && tick.bid >= entry * (1 + p.armPct) - 1e-9) armed = true;
       if (armed) {
         peakBid = peakBid == null ? tick.bid : Math.max(peakBid, tick.bid);
-        if (tick.bid <= peakBid - p.givebackPp * entry + 1e-9) {
+        if (tick.bid <= peakBid - trailGiveback(entry, peakBid, p.givebackPp, p.gainPct) + 1e-9) {
           return { exitPrice: tick.bid, exitTime: tick.t, reason: 'trail', pnl: round2((tick.bid - entry) * 100), peakBid };
         }
       }
@@ -136,11 +142,12 @@ function applySequencing(items) {
 function paramLabel(p) {
   return p.hardTpPct != null
     ? `stop${Math.round(p.stopPct * 100)}/hardTP+${Math.round(p.hardTpPct * 100)}`
-    : `stop${Math.round(p.stopPct * 100)}/arm+${Math.round(p.armPct * 100)}/gb${Math.round(p.givebackPp * 100)}pp`;
+    : `stop${Math.round(p.stopPct * 100)}/arm+${Math.round(p.armPct * 100)}/gb${Math.round(p.givebackPp * 100)}pp${p.gainPct > 0 ? `|${Math.round(p.gainPct * 100)}%gain` : ''}`;
 }
 function isCurrent(p) {
   return p.hardTpPct == null && p.stopPct === CURRENT.stopPct
-    && p.armPct === CURRENT.armPct && p.givebackPp === CURRENT.givebackPp;
+    && p.armPct === CURRENT.armPct && p.givebackPp === CURRENT.givebackPp
+    && !(p.gainPct > 0);
 }
 
 function gridParams() {
@@ -149,6 +156,7 @@ function gridParams() {
     for (const armPct of GRID.armPct)
       for (const givebackPp of GRID.givebackPp)
         out.push({ stopPct, armPct, givebackPp, hardTpPct: null });
+  for (const gainPct of GAIN_PCTS) out.push({ ...CURRENT, gainPct });
   for (const stopPct of GRID.stopPct)
     for (const hardTpPct of GRID.hardTpPct)
       out.push({ stopPct, armPct: null, givebackPp: null, hardTpPct });
@@ -299,6 +307,7 @@ function simulateScaleOut(signal, ticks, params) {
     : (typeof signal.signalTime === 'number'
       ? signal.signalTime : new Date(signal.signalTime).getTime());
   let leg1 = null, leg2 = null, peakBid = null, armed = false, last = null;
+  const forceMins = forceExitMinutesFor(signal.day, FORCE_EXIT_MINUTES);
   const close = (tick, reason) => ({
     reason, exitPrice: tick.bid, exitTime: tick.t,
     pnl: round2((tick.bid - entry) * 100),
@@ -307,7 +316,7 @@ function simulateScaleOut(signal, ticks, params) {
     if (tick.t < sigMs || !(tick.bid > 0)) continue;
     last = tick;
     const mins = tick.etMinutes != null ? tick.etMinutes : etMinutes(new Date(tick.t));
-    if (mins >= FORCE_EXIT_MINUTES) {
+    if (mins >= forceMins) {
       if (!leg1) leg1 = close(tick, 'force-exit');
       if (!leg2) leg2 = close(tick, 'force-exit');
       break;
@@ -322,7 +331,7 @@ function simulateScaleOut(signal, ticks, params) {
       if (!armed && tick.bid >= entry * (1 + p.armPct) - 1e-9) armed = true;
       if (armed) {
         peakBid = peakBid == null ? tick.bid : Math.max(peakBid, tick.bid);
-        if (tick.bid <= peakBid - p.givebackPp * entry + 1e-9) leg2 = close(tick, 'trail');
+        if (tick.bid <= peakBid - trailGiveback(entry, peakBid, p.givebackPp, p.gainPct) + 1e-9) leg2 = close(tick, 'trail');
       }
     }
     if (leg1 && leg2) break;
@@ -928,7 +937,7 @@ function formatReport(data, rows, opts) {
   }
   if (data.entries.length < 30) lines.push('WARNING: small sample (<30) — rankings are noise-prone; do not change live params on this alone.');
   else if (data.entries.length < 80) lines.push('Note: modest sample (<80) — treat top rows as candidates, not conclusions.');
-  lines.push(`Entry ask+${(opts.slippage != null ? opts.slippage : 0.03).toFixed(2)}, 1 contract, force-exit 15:50 ET${opts.sequencing ? ', risk sequencing ON' : ''}. P&L USD/contract.`);
+  lines.push(`Entry ask+${(opts.slippage != null ? opts.slippage : 0.03).toFixed(2)}, 1 contract, force-exit 15:50 ET (12:50 on early closes)${opts.sequencing ? ', risk sequencing ON' : ''}. P&L USD/contract.`);
   lines.push('');
   lines.push('rank  params                  trades  win%   total$  avgWin  avgLoss  maxDD$');
   rows.slice(0, 15).forEach((r, i) => {

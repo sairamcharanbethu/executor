@@ -50,6 +50,7 @@ async function refresh(){
   document.getElementById('cards').innerHTML =
     card('Mode', esc(s.mode.toUpperCase())+(s.killSwitch?' (kill switch on)':'')+(s.entryOnly?' · entry-only':' · live exits'), s.mode==='live'?'warn':'ok') +
     card('Kill switch', s.killSwitch?'ON — trading halted':'off', s.killSwitch?'bad':'ok') +
+    (s.authorAllowlistMissing ? card('Live entries', 'BLOCKED — no approved authors', 'bad') : '') +
     card('Uptime', Math.floor(s.uptimeSec/3600)+'h '+Math.floor(s.uptimeSec%3600/60)+'m') +
     card('IB Gateway', ibOk?'connected':'DISCONNECTED', ibOk?'ok':'bad') +
     card('Market data type', esc(dt)+(dt==='1'?' (live)':''), dt==='1'?'ok':(dt==='—'?'':'bad')) +
@@ -73,7 +74,7 @@ async function refresh(){
   const ru = s.rules;
   document.getElementById('rules').innerHTML =
     'Tickers '+esc(ru.tickers.join(', '))+' · max '+ru.maxOpen+' open · 1 contract, no adds · '+(ru.maxPremiumUsd>0?'premium cap '+fmt$(ru.maxPremiumUsd):'no premium cap')+'<br>'+
-    'Stop −'+(ru.stopPct*100)+'% of fill · trailing TP arms +'+(ru.trailArmPct*100)+'%, exits on '+(ru.trailGivebackPct*100)+'pp-of-fill giveback from peak bid · no hard TP · exits are MARKET sells<br>'+
+    'Stop −'+(ru.stopPct*100)+'% of fill · trailing TP arms +'+(ru.trailArmPct*100)+'%, exits on '+(ru.trailGivebackPct*100)+'pp-of-fill giveback from peak bid'+(ru.trailGivebackGainPct>0?' (or '+(ru.trailGivebackGainPct*100)+'% of peak gain if larger)':'')+' · no hard TP · exits are MARKET sells<br>'+
     'Entries '+esc(ru.tradingWindow||'')+(ru.inWindow?' (in window now)':' (outside window now)')+' · Force-exit '+esc(ru.forceExitEt)+' ET · two losses ends the day · same direction failing twice closes it';
   document.getElementById('events').innerHTML = s.recentEvents.length
     ? s.recentEvents.map(e=>'<div><span class="t">'+esc(new Date(e.at).toLocaleTimeString())+'</span>'+esc(e.summary)+'</div>').join('')

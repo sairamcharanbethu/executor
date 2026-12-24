@@ -1,4 +1,5 @@
 'use strict';
+const { forceExitMinutesFor } = require('./market-hours');
 /*
  * Pure exit-decision logic for live executor positions (Dec 19, 2026).
  * No I/O: executor.js feeds IB bid ticks in, applies the decision.
@@ -8,8 +9,11 @@
  *  - Trail arm:   bid >= fill * (1 + TRAIL_ARM_PCT)             [0.30]
  *  - Trail exit:  once armed, bid <= peakBid - TRAIL_GIVEBACK_PCT * fill
  *                 (giveback in percentage points of entry premium) [0.15]
+ *                 TRAIL_GIVEBACK_GAIN_PCT > 0 widens it for big winners to
+ *                 that share of the peak gain, if larger             [0 = off]
  *  - Force exit:  at/after FORCE_EXIT_ET (default 15:50 ET) on the
- *                 position's day, or any time after that day. Force exit
+ *                 position's day, or any time after that day. Moves
+ *                 earlier on early-close days (15:50 -> 12:50). Force exit
  *                 fires even on a bad/stale/missing bid; the caller picks
  *                 the limit from last known bid or entry.
  * Bad data (bid <= 0 / NaN, quote older than staleMs, marketDataType != 1 incl. unknown/null)
@@ -39,9 +43,17 @@ const DEFAULTS = {
   stopPct: 0.25,
   trailArmPct: 0.30,
   trailGivebackPct: 0.15,
+  trailGivebackGainPct: 0,
   forceExitMinutes: 15 * 60 + 50,
   staleMs: 10000,
 };
+
+// Allowed drop from the peak bid, in $/share. A flat giveback is a
+// shrinking share of the option's price as it runs (15pp of entry is 12%
+// of the price at +30% but 5% at +200%); gainPct scales it instead.
+function trailGiveback(fill, peakBid, givebackPct, gainPct) {
+  return Math.max(givebackPct * fill, (gainPct || 0) * (peakBid - fill));
+}
 
 /*
  * pos: { fillPrice|entry, peakBid, trailArmed, day, lastBidAt(ms epoch),
@@ -59,7 +71,7 @@ function decideExit(pos, bid, now, cfg) {
 
   const today = dayKey(now);
   if (today > pos.day) return out('force-exit', false);
-  if (today === pos.day && etMinutes(now) >= c.forceExitMinutes) return out('force-exit', false);
+  if (today === pos.day && etMinutes(now) >= forceExitMinutesFor(pos.day, c.forceExitMinutes)) return out('force-exit', false);
 
   const badBid = !(typeof bid === 'number' && isFinite(bid) && bid > 0);
   const stale = pos.lastBidAt != null && (now.getTime() - pos.lastBidAt > c.staleMs);
@@ -71,9 +83,9 @@ function decideExit(pos, bid, now, cfg) {
   if (!trailArmed && bid >= fill * (1 + c.trailArmPct) - 1e-9) trailArmed = true;
   if (trailArmed) {
     peakBid = peakBid == null ? bid : Math.max(peakBid, bid);
-    if (bid <= peakBid - c.trailGivebackPct * fill + 1e-9) return out('trail', false);
+    if (bid <= peakBid - trailGiveback(fill, peakBid, c.trailGivebackPct, c.trailGivebackGainPct) + 1e-9) return out('trail', false);
   }
   return out(null, false);
 }
 
-module.exports = { decideExit, etMinutes, dayKey, parseForceExitEt, DEFAULTS };
+module.exports = { decideExit, trailGiveback, etMinutes, dayKey, parseForceExitEt, DEFAULTS };

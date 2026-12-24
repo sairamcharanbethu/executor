@@ -11,7 +11,7 @@ const http = require('http');
 const os = require('os');
 const path = require('path');
 const { EventEmitter } = require('events');
-const { parseEntryCutoffMinutes, entryCutoffEt, formatEt } = require('./guards');
+const { parseEntryCutoffMinutes, entryCutoffEt } = require('./guards');
 
 let n = 0;
 const realLog = console.log;
@@ -23,16 +23,16 @@ assert.strictEqual(parseEntryCutoffMinutes('0'), 0);
 for (const bad of ['', 'abc', '-5', '1.5', '999', '15:30']) assert.strictEqual(parseEntryCutoffMinutes(bad), 20, bad);
 ok('parseEntryCutoffMinutes: default 20, bad values fall back');
 
-assert.strictEqual(formatEt(entryCutoffEt(950, 20)), '15:30');
-assert.strictEqual(formatEt(entryCutoffEt(770, 20)), '12:30');
-assert.strictEqual(formatEt(entryCutoffEt(1000, 20)), '16:00');
+assert.strictEqual(entryCutoffEt(950, 20), 930);
+assert.strictEqual(entryCutoffEt(770, 20), 750);
+assert.strictEqual(entryCutoffEt(1000, 20), 960);
 ok('entryCutoffEt: follows the forced sale, capped at the close');
 
 // --- real executor.js, everything external stubbed ---
 const dataDir = fs.mkdtempSync(path.join(os.tmpdir(), 'executor-cutoff-'));
 for (const k of Object.keys(process.env)) if (/^(SNAPTRADE_|DISCORD_|ZEROGEX_)/.test(k)) delete process.env[k];
 Object.assign(process.env, {
-  DATA_DIR: dataDir, PORT: '0', TICKERS: 'SPY', SIGNAL_SECRET: 'test', SIGNAL_AUTHOR_ALLOWLIST: '',
+  DATA_DIR: dataDir, PORT: '0', TICKERS: 'SPY', SIGNAL_SECRET: 'test', SIGNAL_AUTHOR_ALLOWLIST: 'SAM', EARLY_CLOSE_DATES: '',
   FORCE_EXIT_ET: '15:50', ENTRY_CUTOFF_MINUTES: '', MAX_OPEN: '99', MAX_PREMIUM_USD: '350',
 });
 
@@ -119,6 +119,19 @@ async function signal(signalMs, clockMs) {
   r = await signal(at(9, 29));
   assert.match(r.reason, /outside trading window/); assert.strictEqual(orders.length, 1);
   ok('outside market hours keeps its own reason');
+
+  // Thursday Dec 24, 2026: 13:00 ET close, so forced sale 12:50, cutoff 12:30.
+  const eve = (hh, mm, ss) => at(hh, mm, ss) + 3 * 86400000;
+  r = await signal(eve(12, 29, 59));
+  assert.strictEqual(r.action, 'live_entry', r.reason); assert.strictEqual(orders.length, 2);
+  for (const [h, m] of [[12, 30], [12, 50], [13, 30]]) {
+    r = await signal(eve(h, m));
+    assert.match(r.reason, /past entry cutoff \(12:30 ET/);
+  }
+  assert.strictEqual(orders.length, 2);
+  nowMs = eve(12, 0);
+  assert.strictEqual((await request('GET', '/api/status')).rules.tradingWindow, 'Mon-Fri 09:30-12:30 ET');
+  ok('early-close day: buys stop at 12:30 ET');
 
   nowMs = at(15, 29);
   let rules = (await request('GET', '/api/status')).rules;
