@@ -354,4 +354,25 @@ async function runConcurrent(items, fn) {
   return Promise.allSettled((items || []).map((item, i) => fn(item, i)));
 }
 
-module.exports = { classifyOrderStatus, filledQty, guardExitFillPrice, signalSanity, STRIKE_RAILS, orderMatchesOcc, bootEntryDecision, exitUnknownDecision, createExitClaims, exitManageDecision, runConcurrent, canonicalOcc, positionHeld, guardFillPrice, isStaleSignal, createMutex, rememberId, parseAllowlist, authorAllowed, SIGNAL_RE, MAX_SIGNAL_CONTENT, parseSignal, looksLikeSignal, tailEventLines, fastPollDelay, isRateLimitError };
+// Entry cutoff (Dec 24, 2026): new buys stop a set number of minutes
+// before the forced sale, so a late fill is not sold almost immediately.
+// Expressed as a lead time, not a clock time, so it follows FORCE_EXIT_ET.
+const DEFAULT_ENTRY_CUTOFF_MINUTES = 20;
+// Whole minutes 0-360; anything else falls back to the default so a typo
+// can neither re-open late entries nor block the whole day.
+function parseEntryCutoffMinutes(s) {
+  const v = String(s == null ? '' : s).trim();
+  if (!/^\d{1,3}$/.test(v)) return DEFAULT_ENTRY_CUTOFF_MINUTES;
+  const n = parseInt(v, 10);
+  return n <= 360 ? n : DEFAULT_ENTRY_CUTOFF_MINUTES;
+}
+// Minutes since ET midnight at/after which no new entry is allowed. Never
+// later than the 16:00 close, even if the forced sale is set after it.
+function entryCutoffEt(forceExitMinutes, cutoffMinutes) {
+  return Math.min(forceExitMinutes - cutoffMinutes, 960);
+}
+function formatEt(mins) {
+  return `${String(Math.floor(mins / 60)).padStart(2, '0')}:${String(mins % 60).padStart(2, '0')}`;
+}
+
+module.exports = { DEFAULT_ENTRY_CUTOFF_MINUTES, parseEntryCutoffMinutes, entryCutoffEt, formatEt, classifyOrderStatus, filledQty, guardExitFillPrice, signalSanity, STRIKE_RAILS, orderMatchesOcc, bootEntryDecision, exitUnknownDecision, createExitClaims, exitManageDecision, runConcurrent, canonicalOcc, positionHeld, guardFillPrice, isStaleSignal, createMutex, rememberId, parseAllowlist, authorAllowed, SIGNAL_RE, MAX_SIGNAL_CONTENT, parseSignal, looksLikeSignal, tailEventLines, fastPollDelay, isRateLimitError };

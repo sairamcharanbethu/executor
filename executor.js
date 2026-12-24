@@ -24,7 +24,7 @@
  * Env:
  *  PORT, DATA_DIR, TICKERS, MAX_OPEN, POLL_SECONDS
  *  STOP_PCT, TP_PCT (shadow only), TRAIL_ARM_PCT, TRAIL_GIVEBACK_PCT,
- *  FORCE_EXIT_ET, IB_HOST, IB_PORT, IB_CLIENT_ID
+ *  FORCE_EXIT_ET, ENTRY_CUTOFF_MINUTES (before FORCE_EXIT_ET), IB_HOST, IB_PORT, IB_CLIENT_ID
  *  LIVE_TRADING, ENTRY_ONLY, LIVE_INCLUDE_PRE10, MAX_PREMIUM_USD,
  *  SNAPTRADE_* (see live.js)
  */
@@ -39,7 +39,7 @@ const { HTML: DASHBOARD_HTML } = require('./dashboard');
 const { BidPathRecorder } = require('./recorder');
 const { logGamma } = require('./gamma');
 const { logSession } = require('./session');
-const { positionHeld, guardFillPrice, guardExitFillPrice, classifyOrderStatus, filledQty, signalSanity, orderMatchesOcc, bootEntryDecision, exitUnknownDecision, createExitClaims, exitManageDecision, runConcurrent, isStaleSignal, createMutex, rememberId, parseAllowlist, authorAllowed, parseSignal, looksLikeSignal, MAX_SIGNAL_CONTENT, tailEventLines, fastPollDelay, isRateLimitError } = require('./guards');
+const { positionHeld, guardFillPrice, guardExitFillPrice, classifyOrderStatus, filledQty, signalSanity, orderMatchesOcc, bootEntryDecision, exitUnknownDecision, createExitClaims, exitManageDecision, runConcurrent, isStaleSignal, createMutex, rememberId, parseAllowlist, authorAllowed, parseSignal, looksLikeSignal, MAX_SIGNAL_CONTENT, tailEventLines, fastPollDelay, isRateLimitError, parseEntryCutoffMinutes, entryCutoffEt, formatEt } = require('./guards');
 const crypto = require('crypto');
 const STARTED_AT = Date.now();
 const killSwitchOn = () => fs.existsSync(path.join(DATA_DIR, 'KILL'));
@@ -63,6 +63,7 @@ const EXIT_CFG = {
   forceExitMinutes: parseForceExitEt(process.env.FORCE_EXIT_ET || '15:50'),
   staleMs: 10000,
 };
+const ENTRY_CUTOFF_MINUTES = parseEntryCutoffMinutes(process.env.ENTRY_CUTOFF_MINUTES);
 const EXIT_REPLACE_SECONDS = parseInt(process.env.EXIT_REPLACE_SECONDS || '15', 10);
 const ENTRY_TTL_SECONDS = parseInt(process.env.ENTRY_TTL_SECONDS || '120', 10);
 
@@ -127,13 +128,19 @@ function etMinutes(date) {
   const m = parseInt(parts.find(p => p.type === 'minute').value, 10);
   return h * 60 + m;
 }
-// Trading window (Sai, Dec 19 2026): entries only Mon-Fri 09:30-16:00 ET.
-// Exits are unaffected (force-exit 15:50 ET still closes anything open).
+// Market session, Mon-Fri 09:30-16:00 ET. Signals are recorded for research
+// across all of it; new entries stop earlier, see inEntryWindow.
 function inTradingWindow(date) {
   const wd = new Intl.DateTimeFormat('en-CA', { timeZone: 'America/Toronto', weekday: 'short' }).format(date);
   if (wd === 'Sat' || wd === 'Sun') return false;
   const mins = etMinutes(date);
   return mins >= 570 && mins < 960;
+}
+// Entries stop ENTRY_CUTOFF_MINUTES before the forced sale (default 15:30 ET
+// against a 15:50 force-exit). Exits are unaffected.
+const entryCutoff = () => entryCutoffEt(EXIT_CFG.forceExitMinutes, ENTRY_CUTOFF_MINUTES);
+function inEntryWindow(date) {
+  return inTradingWindow(date) && etMinutes(date) < entryCutoff();
 }
 function dayStats(key) {
   if (!state.days[key]) state.days[key] = { losses: 0, wins: 0, dirLosses: {}, taken: 0, skipped: 0, pnl: 0 };
@@ -254,6 +261,7 @@ async function handleSignal(msg) {
   };
   if (isStaleSignal(signalTime, new Date(), 120000)) return skip(signalTime.getTime() - Date.now() > 5000 ? 'future-dated signal' : 'stale signal (>120s old)');
   if (!inTradingWindow(signalTime) || !inTradingWindow(new Date())) return skip('outside trading window (Mon-Fri 09:30-16:00 ET)');
+  if (!inEntryWindow(signalTime) || !inEntryWindow(new Date())) return skip(`past entry cutoff (${formatEt(entryCutoff())} ET, ${ENTRY_CUTOFF_MINUTES}m before force-exit)`);
   if (ticker === 'SPX') return skip('SPX blocked');
   if (state.open.some(p => p.occ === occ)) return skip('already open in this contract (no adds)');
   if (state.open.length >= MAX_OPEN) return skip(`max open positions (${MAX_OPEN})`);
@@ -1111,7 +1119,7 @@ function apiStatus() {
       stopPct: EXIT_CFG.stopPct, trailArmPct: EXIT_CFG.trailArmPct,
       trailGivebackPct: EXIT_CFG.trailGivebackPct,
       forceExitEt: process.env.FORCE_EXIT_ET || '15:50',
-      tradingWindow: 'Mon-Fri 09:30-16:00 ET', inWindow: inTradingWindow(new Date()),
+      tradingWindow: `Mon-Fri 09:30-${formatEt(entryCutoff())} ET`, inWindow: inEntryWindow(new Date()),
     },
     today: { taken: today.taken, skipped: today.skipped, wins: today.wins, losses: today.losses, pnl: today.pnl || 0 },
     open: state.open.map(p => {
