@@ -6,5 +6,5 @@ FROM node:22-slim
 WORKDIR /app
 COPY package.json ./
 RUN npm install --omit=dev --no-audit --no-fund
-COPY executor.js live.js ibfeed.js exit-logic.js guards.js alerts.js dashboard.js recorder.js gamma.js session.js tune-exits.js ib-test.js test-exit.js test-live-gate.js ./
+COPY executor.js live.js ibfeed.js exit-logic.js guards.js alerts.js dashboard.js recorder.js gamma.js session.js tune-exits.js ib-test.js test-exit.js ./
 CMD ["node", "executor.js"]
