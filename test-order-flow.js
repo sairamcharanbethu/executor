@@ -344,3 +344,35 @@ flow('retry: a crash during the holdings check still sells exactly once after re
   assert.strictEqual(h.snaptrade.sells.length, 1);
   assert.deepStrictEqual(h.state().open, []);
 });
+
+// --- option prices lost while the connection stays up ---
+
+flow('prices: IB code 1101 (subscriptions lost) requests them again and the stop works', {}, async (h) => {
+  await h.boot();
+  await h.openPosition();
+  h.ib.bid(2.00);
+  h.ib.subs.clear(); // IB dropped the subscription; our socket never closed
+  await h.priceCollapse();
+  assert.strictEqual(h.snaptrade.sells.length, 0);
+  h.ib.api.emit('error', new Error('restored, data lost'), 1101, -1);
+  await settle();
+  assert.strictEqual(h.ib.subs.size, 1);
+  assert.strictEqual(h.snaptrade.sells.length, 0, 'the old quote must not sell');
+  await h.priceCollapse();
+  assert.strictEqual(h.snaptrade.sells.length, 1);
+});
+
+flow('prices: 60s of silence requests them again, once a minute, and the stop works', {}, async (h) => {
+  await h.boot();
+  await h.openPosition();
+  h.ib.bid(2.00);
+  h.ib.subs.clear();
+  await h.advance(50000);
+  assert.strictEqual(h.ib.subs.size, 0);
+  await h.advance(20000);
+  assert.strictEqual(h.ib.subs.size, 1);
+  await h.advance(30000);
+  assert.strictEqual(h.events('ib_resubscribe').length, 1);
+  await h.priceCollapse();
+  assert.strictEqual(h.snaptrade.sells.length, 1);
+});

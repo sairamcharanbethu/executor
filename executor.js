@@ -1096,6 +1096,13 @@ async function pollLivePositionImpl(pos) {
   const noTicks = inTradingWindow(now) && (
     (tickAgeMs == null && pos.subscribedAt && Date.now() - pos.subscribedAt > 60000)
     || (tickAgeMs != null && tickAgeMs > 60000));
+  // Connected but silent: the subscription was lost or refused. Ask again.
+  if (noTicks && feed.connected && Date.now() - (pos.resubscribedAt || 0) > 60000) {
+    pos.resubscribedAt = Date.now();
+    record({ event: 'ib_resubscribe', occ: pos.occ, tickAgeMs });
+    log('warn', `no option prices for ${pos.occ} in 60s — requesting them again`);
+    feed.resubscribe(pos.occ);
+  }
   const unhealthy = pos.dataType !== 1
     || (!feed.connected && feed.status().disconnectedForMs > 30000)
     || noTicks;
@@ -1148,6 +1155,7 @@ function eventSummary(e) {
     case 'underlying_blind': return `Underlying exit inactive ${o}: ${e.reason}`;
     case 'manual_exit_detected': return `Manual exit detected ${o} (${e.reason})`;
     case 'ib_data_unhealthy': return `IB data unhealthy ${o} ${e.reason || ('dataType=' + e.dataType)}`;
+    case 'ib_resubscribe': return `No prices for ${o} in 60s, requested again`;
     case 'ib_error': return `IB error ${e.code} ${o}: ${e.message || ''}`;
     case 'kill_switch_detected': return 'Kill switch detected';
     default: return `${e.event} ${o}`.trim();
