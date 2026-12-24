@@ -122,7 +122,7 @@ flow('IB drops and returns: the ETF stop still works', STOP, async (h) => {
   assert.strictEqual(h.snaptrade.sells.length, 1);
 });
 
-flow('restart with an open trade: the ETF stop still measures from the signal', STOP, async (h) => {
+flow('restart with an open trade: the ETF stop still measures from the original entry', STOP, async (h) => {
   await h.openPosition(); h.ib.bid(2.00);
   h.ib.barHistory = [...history(START - MIN), bar(START, 688), bar(START + MIN, 688)];
   await h.advance(START + MIN + 1000 - Date.now());
@@ -139,6 +139,40 @@ flow('time stop: sells a flat trade after the limit, not before', { TIME_STOP_MI
   h.ib.bid(1.95); await h.advance(1000);
   assert.deepStrictEqual(reasons(h), ['time-stop']);
   assert.strictEqual(h.snaptrade.sells.length, 1);
+});
+
+flow('ETF bars stop arriving on a live connection: requested again, then used', STOP, async (h) => {
+  await h.openPosition(); h.ib.bid(2.00);
+  const first = [...h.ib.barReqs.keys()][0];
+  h.ib.barHistory = [...history(START - MIN), bar(START, 690), bar(START + MIN, 688), bar(START + 2 * MIN, 688)];
+  await h.advance(START + 2 * MIN + 1000 - Date.now()); // silence, no disconnect
+  assert.ok(!h.ib.barReqs.has(first), 'the dead request is cancelled');
+  assert.deepStrictEqual(reasons(h), ['underlying-stop']);
+});
+
+flow('IB code 1101 (subscriptions lost): ETF bars requested again', STOP, async (h) => {
+  await h.openPosition(); h.ib.bid(2.00);
+  await h.advance(35000);
+  const first = [...h.ib.barReqs.keys()][0];
+  h.ib.api.emit('error', new Error('restored, data lost'), 1101, -1);
+  await h.advance(6000);
+  assert.ok([...h.ib.barReqs.keys()].some(id => id > first));
+});
+
+flow('late signal: an ETF drop before the fill does not sell at once', { ...STOP, ...VWAP }, async (h) => {
+  const at = START; // signal stamped 11:00:00, delivered and filled at 11:01:40
+  h.ib.barHistory = [...history(at - MIN), bar(at, 688), bar(at + MIN, 688)];
+  await h.advance(100000, 5000);
+  const mid = 'entry mid $1.95 (bid 1.90 / ask 2.00) TP ref +50% -> $3.00';
+  await h.request('POST', '/signal', { secret: 'test-secret', body: { id: 'late', author: 'SAM', content: `LONG SPY → CALL 690 ${mid}`, timestamp: new Date(at).toISOString() } });
+  await h.advance(6000);
+  assert.strictEqual(h.state().open[0].entryConfirmed, true);
+  assert.strictEqual(h.snaptrade.sells.length, 0);
+  h.ib.bar(bar(at + 2 * MIN, 686)); await settle(); // 11:01 closed flat at 688
+  assert.strictEqual(h.snaptrade.sells.length, 0);
+  await h.advance(at + 3 * MIN + 1000 - Date.now(), 5000);
+  h.ib.bar(bar(at + 3 * MIN, 686)); await h.advance(1000); // 11:02 closed 0.29% below the fill
+  assert.deepStrictEqual(reasons(h), ['underlying-stop']);
 });
 
 test('VWAP rule needs every minute since the open, and the right side at entry', () => {

@@ -45,6 +45,8 @@ function stockContract(symbol) {
 }
 // IB refuses an identical historical request within 15s.
 const BARS_RETRY_MS = 30000;
+// Bars update every few seconds; this long without one means the stream died.
+const BARS_STALL_MS = 90000;
 
 class IBFeed extends EventEmitter {
   constructor() {
@@ -55,7 +57,7 @@ class IBFeed extends EventEmitter {
     this.subs = new Map(); // key -> { reqId, contract, bid, ask, dataType, lastBidAt }
     this.reqToKey = new Map();
     this.nextReqId = 1000;
-    this.barSubs = new Map(); // symbol -> { reqId, bars: Map(t -> bar), requestedAt, loaded, error }
+    this.barSubs = new Map(); // symbol -> { reqId, bars: Map(t -> bar), requestedAt, updatedAt, loaded, error }
     this.reconnectTimer = null;
     this.backoffMs = 2000;
     this.stopped = false;
@@ -94,6 +96,9 @@ class IBFeed extends EventEmitter {
       // 2104/2106/2158 = data-farm OK notices; 2103/2105/2157 = farm broken.
       if ([2104, 2106, 2158].includes(code)) { log('info', `farm ok (${code}) ${err.message}`); return; }
       log('warn', `error code=${code} reqId=${reqId} key=${key}: ${err.message}`);
+      // 1101: IB's own link came back but subscriptions were lost. It has no
+      // request id, and our socket never dropped.
+      if (code === 1101) for (const sub of this.barSubs.values()) this._resetBars(sub);
       // 2100-2999 are warnings that leave the request running.
       const barSub = this._barSub(reqId);
       if (barSub && !(code >= 2100 && code < 3000)) { this._resetBars(barSub.sub); barSub.sub.error = `${code} ${err.message}`; }
@@ -173,13 +178,14 @@ class IBFeed extends EventEmitter {
   _putBar({ sub }, time, o, h, l, c, v) {
     const t = Number(time) * 1000; // formatDate 2: epoch seconds
     if (!isFinite(t) || !(c > 0)) return false;
+    sub.updatedAt = Date.now();
     const isNew = !sub.bars.has(t);
     sub.bars.set(t, { t, o, h, l, c, v: v > 0 ? Number(v) : 0 });
     return isNew;
   }
 
   // Keep 1-minute bars flowing for exactly these symbols. Call it as often
-  // as you like: failed requests are retried, at most every 30s.
+  // as you like: failed or stalled requests are retried, at most every 30s.
   syncBars(symbols) {
     const want = new Set(symbols);
     for (const [symbol, sub] of this.barSubs) {
@@ -191,7 +197,12 @@ class IBFeed extends EventEmitter {
     }
     for (const symbol of want) {
       let sub = this.barSubs.get(symbol);
-      if (!sub) { sub = { requestedAt: 0, error: null }; this._resetBars(sub); this.barSubs.set(symbol, sub); }
+      if (!sub) { sub = { requestedAt: 0, updatedAt: 0, error: null }; this._resetBars(sub); this.barSubs.set(symbol, sub); }
+      if (this.connected && sub.reqId != null && Date.now() - Math.max(sub.requestedAt, sub.updatedAt) > BARS_STALL_MS) {
+        log('warn', `1m bars ${symbol} stalled, requesting again`);
+        try { this.ib.cancelHistoricalData(sub.reqId); } catch (_) {}
+        this._resetBars(sub);
+      }
       if (!this.connected || sub.reqId != null || Date.now() - sub.requestedAt < BARS_RETRY_MS) continue;
       sub.reqId = this.nextReqId++;
       sub.requestedAt = Date.now();

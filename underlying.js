@@ -6,7 +6,8 @@
  * [{ t: ms at bar start, o, h, l, c, v }].
  *
  *  spot  1m close at least `bp` basis points against the trade, measured
- *        from the last 1m close before the signal.
+ *        from the last 1m close before entry (live: the fill; offline: the
+ *        signal, since recorded signals have no fill).
  *  vwap  1m close on the wrong side of session VWAP. Applies only when
  *        the trade was entered on the right side of it.
  */
@@ -50,7 +51,9 @@ const wrongSide = (close, level, bullish) => (bullish ? close < level : close > 
 
 /*
  * Live decision from the latest completed bar.
- * pos: { entryTime (signal time), dir, cp, day }
+ * pos: { fillConfirmedAt, entryTime (signal time), dir, cp, day }
+ * The move is measured from the fill, not the signal: if the ETF had already
+ * dropped before a late fill, the trade must not be sold the moment it opens.
  * bars: completed bars; cfg: { spotStopBp, vwapExit }
  * Returns { exit: null|'underlying-stop'|'vwap-break', blind: null|reason,
  *           entrySpot, spot, stopLevel, vwap }.
@@ -67,10 +70,11 @@ function decideUnderlyingExit(pos, bars, now, cfg) {
   if (nowMs - (bs[last].t + BAR_MS) > FRESH_MS) return { ...out, blind: 'stale bars' };
   out.spot = bs[last].c;
   const bullish = isBullish(pos);
-  const entry = entryIndex(bs, toMs(pos.entryTime));
+  const entryMs = toMs(pos.fillConfirmedAt || pos.entryTime);
+  const entry = entryIndex(bs, entryMs);
   if (entry < 0) return { ...out, blind: 'no bar before entry' };
-  // A gap just before the signal would measure the move from an old price.
-  if (toMs(pos.entryTime) - (bs[entry].t + BAR_MS) > FRESH_MS) return { ...out, blind: 'gap before entry' };
+  // A gap just before the fill would measure the move from an old price.
+  if (entryMs - (bs[entry].t + BAR_MS) > FRESH_MS) return { ...out, blind: 'gap before entry' };
   out.entrySpot = bs[entry].c;
   if (cfg.spotStopBp > 0) out.stopLevel = spotStopLevel(out.entrySpot, bullish, cfg.spotStopBp);
   let vwapApplies = false;
