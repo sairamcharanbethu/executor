@@ -16,7 +16,9 @@
  *      stop        bid <= fill * (1 - STOP_PCT)              [0.25]
  *      trail arm   bid >= fill * (1 + TRAIL_ARM_PCT)         [0.30]
  *      trail exit  bid <= peakBid - TRAIL_GIVEBACK_PCT*fill  [0.15]
+ *                  (TRAIL_GIVEBACK_GAIN_PCT widens it for big winners; off)
  *      force-exit  at/after FORCE_EXIT_ET                    [15:50]
+ *                  (same distance before the bell on early closes: 12:50)
  *    No hard take-profit. Exit = SELL_TO_CLOSE MARKET order (Sai,
  *    Dec 20 2026; trailing-stop method). A resting unfilled market exit
  *    alerts and is never replaced with a second sell.
@@ -24,7 +26,7 @@
  * Env:
  *  PORT, DATA_DIR, TICKERS, MAX_OPEN, POLL_SECONDS
  *  STOP_PCT, TP_PCT (shadow only), TRAIL_ARM_PCT, TRAIL_GIVEBACK_PCT,
- *  FORCE_EXIT_ET, IB_HOST, IB_PORT, IB_CLIENT_ID
+ *  TRAIL_GIVEBACK_GAIN_PCT, FORCE_EXIT_ET, EARLY_CLOSE_DATES, IB_HOST, IB_PORT, IB_CLIENT_ID
  *  LIVE_TRADING, ENTRY_ONLY, LIVE_INCLUDE_PRE10, MAX_PREMIUM_USD,
  *  SIGNAL_AUTHOR_ALLOWLIST (required for live), SNAPTRADE_* (see live.js)
  */
@@ -32,14 +34,15 @@ const fs = require('fs');
 const http = require('http');
 const path = require('path');
 const live = require('./live');
-const { decideExit, parseForceExitEt } = require('./exit-logic');
+const { decideExit, trailGiveback, parseForceExitEt } = require('./exit-logic');
+const { forceExitMinutesFor } = require('./market-hours');
 const { IBFeed, contractFor } = require('./ibfeed');
 const { alert, alertsEnabled } = require('./alerts');
 const { HTML: DASHBOARD_HTML } = require('./dashboard');
 const { BidPathRecorder } = require('./recorder');
 const { logGamma } = require('./gamma');
 const { logSession } = require('./session');
-const { positionHeld, guardFillPrice, guardExitFillPrice, classifyOrderStatus, filledQty, signalSanity, orderMatchesOcc, bootEntryDecision, exitUnknownDecision, createExitClaims, exitManageDecision, runConcurrent, isStaleSignal, createMutex, rememberId, parseAllowlist, authorAllowed, parseSignal, looksLikeSignal, MAX_SIGNAL_CONTENT, tailEventLines, fastPollDelay, isRateLimitError } = require('./guards');
+const { positionHeld, guardFillPrice, guardExitFillPrice, classifyOrderStatus, filledQty, signalSanity, spreadHitsStop, excludeClosedOrders, orderMatchesOcc, bootEntryDecision, exitUnknownDecision, createExitClaims, exitManageDecision, runConcurrent, isStaleSignal, createMutex, rememberId, parseAllowlist, authorAllowed, parseSignal, looksLikeSignal, MAX_SIGNAL_CONTENT, tailEventLines, fastPollDelay, isRateLimitError } = require('./guards');
 const crypto = require('crypto');
 const STARTED_AT = Date.now();
 const killSwitchOn = () => fs.existsSync(path.join(DATA_DIR, 'KILL'));
@@ -60,9 +63,13 @@ const EXIT_CFG = {
   stopPct: STOP_PCT,
   trailArmPct: parseFloat(process.env.TRAIL_ARM_PCT || '0.30'),
   trailGivebackPct: parseFloat(process.env.TRAIL_GIVEBACK_PCT || '0.15'),
+  trailGivebackGainPct: parseFloat(process.env.TRAIL_GIVEBACK_GAIN_PCT || '0') || 0,
   forceExitMinutes: parseForceExitEt(process.env.FORCE_EXIT_ET || '15:50'),
   staleMs: 10000,
 };
+// Forced-sale time for a given day (earlier on early-close days).
+const forceExitFor = (day) => forceExitMinutesFor(day, EXIT_CFG.forceExitMinutes);
+const hhmm = (mins) => `${Math.floor(mins / 60)}:${String(mins % 60).padStart(2, '0')}`;
 const EXIT_REPLACE_SECONDS = parseInt(process.env.EXIT_REPLACE_SECONDS || '15', 10);
 const ENTRY_TTL_SECONDS = parseInt(process.env.ENTRY_TTL_SECONDS || '120', 10);
 
@@ -91,6 +98,11 @@ if (!Array.isArray(state.open)) state.open = [];
 if (!state.days) state.days = {};
 if (!state.lastSignalAt) state.lastSignalAt = null;
 if (!Array.isArray(state.seenMessageIds)) state.seenMessageIds = [];
+if (!Array.isArray(state.closedOrderIds)) state.closedOrderIds = [];
+function rememberClosedOrders(pos) {
+  rememberId(state.closedOrderIds, pos.entryOrderId, 200);
+  rememberId(state.closedOrderIds, pos.exitOrderId, 200);
+}
 function saveState() {
   // Atomic: tmp + rename, so a crash mid-write cannot corrupt state.json
   // and orphan filled positions on boot. Never throws into the trading
@@ -261,6 +273,9 @@ async function handleSignal(msg) {
   if ((stats.dirLosses[dir] || 0) >= 2) { alert(`Executor skip ${occ}: ${dir} direction failed twice today`, 'skip-dir-'+key+dir, 3600000); return skip(`${dir} direction failed twice today`); }
 
   const entry = parseFloat(askS);
+  if (spreadHitsStop({ bid: parseFloat(bidS), ask: entry, stopPct: STOP_PCT })) {
+    return skip(`spread too wide for the stop (bid $${bidS} is already ${STOP_PCT * 100}%+ below ask $${askS})`);
+  }
   const pre10 = etMinutes(signalTime) < 600;
   const wantLive = live.liveEnabled() && (!pre10 || process.env.LIVE_INCLUDE_PRE10 === '1');
   const cap = ticker === 'SPX' ? parseFloat(process.env.MAX_PREMIUM_SPX_USD || '350') : live.MAX_PREMIUM_USD;
@@ -379,6 +394,7 @@ function closePosition(pos, exitPrice, reason, exitTime, exitFillSource) {
     stats.pnl = round2((stats.pnl || 0) + pnl);
   }
   state.open = state.open.filter(p => p !== pos);
+  rememberClosedOrders(pos);
   exitClaims.release(pos.occ, pos);
   saveState();
   releaseFeedSub(pos.occ);
@@ -424,10 +440,10 @@ async function pollShadowPositions() {
         if (closed) continue;
         const last = bars[bars.length - 1];
         const now = new Date();
-        const pastForce = dayKey(now) > pos.day || (dayKey(now) === pos.day && etMinutes(now) >= 955);
+        const pastForce = dayKey(now) > pos.day || (dayKey(now) === pos.day && etMinutes(now) >= forceExitFor(pos.day) + 5);
         const replayPast = entryTime < new Date(now.getTime() - 6 * 3600e3);
         if (pastForce || replayPast) {
-          closePosition(pos, last.close, 'force-exit 15:55/last print', last.t);
+          closePosition(pos, last.close, `force-exit ${hhmm(forceExitFor(pos.day) + 5)}/last print`, last.t);
         } else {
           saveState();
         }
@@ -448,7 +464,7 @@ async function pollExitsImpl() {
   if (!killSwitchOn()) killAlerted = false;
   { // day summary once, at/after force-exit time, if anything traded
     const now = new Date(); const key = dayKey(now); const stats = dayStats(key);
-    if (!stats.summarySent && stats.taken > 0 && etMinutes(now) >= EXIT_CFG.forceExitMinutes) {
+    if (!stats.summarySent && stats.taken > 0 && etMinutes(now) >= forceExitFor(key)) {
       stats.summarySent = true; saveState();
       alert(`Executor day summary ${key}: taken ${stats.taken}, skipped ${stats.skipped}, W ${stats.wins} / L ${stats.losses}, realized P&L $${stats.pnl || 0}, open ${state.open.length}`);
     }
@@ -574,7 +590,7 @@ async function matchingOrders(pos, side) {
         return side === 'BUY' ? a.includes('BUY') : a.includes('SELL');
       })
       .map(o => ({ id: o.brokerage_order_id || null, cls: classifyOrderStatus(o.status), status: o.status || null, filledQty: filledQty(o), raw: o }));
-    return { ok: true, orders };
+    return { ok: true, orders: excludeClosedOrders(orders, state.closedOrderIds) };
   } catch (e) {
     log('warn', `recent orders lookup failed ${pos.occ}: ${e.message}`);
     return { ok: false, orders: [] };
@@ -597,6 +613,7 @@ function canManualClose(pos) {
 
 function closeManual(pos, reason) {
   state.open = state.open.filter(p => p !== pos);
+  rememberClosedOrders(pos);
   exitClaims.release(pos.occ, pos);
   saveState();
   releaseFeedSub(pos.occ);
@@ -734,6 +751,7 @@ async function manageExitOrder(pos, now) {
       if (decision === 'close-gone') {
         const exec = look.orders.find(x => x.cls === 'filled');
         const fill = exec ? guardedExitFill(pos, live.extractFillPrice(exec.raw)) : null;
+        if (exec && exec.id) pos.exitOrderId = exec.id;
         closePosition(pos, fill != null ? fill : (pos.lastBid != null ? pos.lastBid : pos.entry),
           `live ${pos.exitReason} reconciled (holdings gone)`, now,
           fill != null ? 'execution_price (reconciled)' : 'last bid (exit reconciled, no fill price)');
@@ -858,7 +876,7 @@ async function confirmEntry(pos) {
 }
 
 // Entry still unconfirmed: enforce TTL (cancel unfilled > ENTRY_TTL_SECONDS
-// or after 15:45 ET / next day) so a stale limit cannot fill hours later
+// or within 5 min of force-exit / next day) so a stale limit cannot fill hours later
 // and force-exit is never blocked by a working entry. Cancel is never
 // assumed: status is re-checked; filled-during-cancel proceeds as filled;
 // unconfirmed cancel keeps watching and retries (throttled) with alerts.
@@ -921,7 +939,7 @@ async function manageUnconfirmedEntry(pos, now) {
   const ageMs = now - new Date(pos.entryPlacedAt || pos.entryTime);
   const pastTtl = ageMs > ENTRY_TTL_SECONDS * 1000
     || dayKey(now) > pos.day
-    || (dayKey(now) === pos.day && etMinutes(now) >= 945); // 15:45 ET
+    || (dayKey(now) === pos.day && etMinutes(now) >= forceExitFor(pos.day) - 5);
   if (!pastTtl) return 'working';
   const sinceCancel = pos.entryCancelRequestedAt ? now - new Date(pos.entryCancelRequestedAt) : Infinity;
   if (sinceCancel < 30000) return 'working'; // cancel already requested; keep watching
@@ -1111,7 +1129,8 @@ function apiStatus() {
       tickers: TICKERS, maxOpen: MAX_OPEN, maxPremiumUsd: live.MAX_PREMIUM_USD,
       stopPct: EXIT_CFG.stopPct, trailArmPct: EXIT_CFG.trailArmPct,
       trailGivebackPct: EXIT_CFG.trailGivebackPct,
-      forceExitEt: process.env.FORCE_EXIT_ET || '15:50',
+      trailGivebackGainPct: EXIT_CFG.trailGivebackGainPct,
+      forceExitEt: hhmm(forceExitFor(dayKey(new Date()))),
       tradingWindow: 'Mon-Fri 09:30-16:00 ET', inWindow: inTradingWindow(new Date()),
     },
     today: { taken: today.taken, skipped: today.skipped, wins: today.wins, losses: today.losses, pnl: today.pnl || 0 },
@@ -1122,7 +1141,7 @@ function apiStatus() {
         pctVsFill: p.lastBid != null && basis ? (p.lastBid - basis) / basis : null,
         stopLevel: basis ? round2(basis * (1 - EXIT_CFG.stopPct)) : null,
         trailExitLevel: p.trailArmed && p.peakBid != null && basis
-          ? round2(p.peakBid - EXIT_CFG.trailGivebackPct * basis) : null,
+          ? round2(p.peakBid - trailGiveback(basis, p.peakBid, EXIT_CFG.trailGivebackPct, EXIT_CFG.trailGivebackGainPct)) : null,
       };
     }),
     recorder: recorder ? recorder.status(dayKey(new Date())) : null,
@@ -1151,7 +1170,7 @@ const server = http.createServer((req, res) => {
   if (req.method === 'GET' && req.url === '/status') return send(200, {
     mode: live.liveEnabled() ? 'live' : 'shadow',
     entryOnly: live.ENTRY_ONLY,
-    exitCfg: { ...EXIT_CFG, forceExitEt: process.env.FORCE_EXIT_ET || '15:50' },
+    exitCfg: { ...EXIT_CFG, forceExitEt: hhmm(forceExitFor(dayKey(new Date()))) },
     ib: feed ? feed.status() : { ibConnected: false, note: 'feed not started (entry-only or no live positions yet)' },
     open: state.open.map(p => ({
       ...p,
@@ -1201,12 +1220,12 @@ const server = http.createServer((req, res) => {
 
 server.listen(PORT, () => {
   log('info', `Signal executor (${live.liveEnabled() ? 'LIVE' : 'SHADOW'}) listening on :${PORT}, tickers=${TICKERS.join(',')} maxOpen=${MAX_OPEN} entryOnly=${live.ENTRY_ONLY}`);
-  alert(`Executor started: mode ${live.liveEnabled() ? 'LIVE' : 'SHADOW'}, ${live.ENTRY_ONLY ? 'entry-only (manual exits)' : `live exits: stop -${EXIT_CFG.stopPct*100}%, trail arm +${EXIT_CFG.trailArmPct*100}% / ${EXIT_CFG.trailGivebackPct*100}pp giveback, force-exit ${process.env.FORCE_EXIT_ET || '15:50'} ET`}, tickers ${TICKERS.join(',')}, max open ${MAX_OPEN}, kill switch ${killSwitchOn() ? 'ON' : 'off'}.${process.env.DASHBOARD_URL ? ` Dashboard: ${process.env.DASHBOARD_URL}` : ''}`);
+  alert(`Executor started: mode ${live.liveEnabled() ? 'LIVE' : 'SHADOW'}, ${live.ENTRY_ONLY ? 'entry-only (manual exits)' : `live exits: stop -${EXIT_CFG.stopPct*100}%, trail arm +${EXIT_CFG.trailArmPct*100}% / ${EXIT_CFG.trailGivebackPct*100}pp giveback, force-exit ${hhmm(forceExitFor(dayKey(new Date())))} ET`}, tickers ${TICKERS.join(',')}, max open ${MAX_OPEN}, kill switch ${killSwitchOn() ? 'ON' : 'off'}.${process.env.DASHBOARD_URL ? ` Dashboard: ${process.env.DASHBOARD_URL}` : ''}`);
   // Bid-path recorder runs regardless of entry mode (passive research).
   try {
     ensureRecorder();
     const today = dayKey(new Date());
-    if (inTradingWindow(new Date()) && etMinutes(new Date()) < 955) {
+    if (inTradingWindow(new Date()) && etMinutes(new Date()) < forceExitFor(today) + 5) {
       const idxFile = path.join(DATA_DIR, `signals-${today}.jsonl`);
       let restored = 0;
       if (fs.existsSync(idxFile)) {
@@ -1219,7 +1238,7 @@ server.listen(PORT, () => {
     }
   } catch (e) { log('warn', `recorder boot: ${e.message}`); }
   {
-    if (!live.ENTRY_ONLY) log('info', `Live exit rules: stop -${EXIT_CFG.stopPct * 100}% of fill; trail arms +${EXIT_CFG.trailArmPct * 100}%, exits on ${EXIT_CFG.trailGivebackPct * 100}pp-of-fill giveback from peak bid; force-exit ${process.env.FORCE_EXIT_ET || '15:50'} ET; no hard TP`);
+    if (!live.ENTRY_ONLY) log('info', `Live exit rules: stop -${EXIT_CFG.stopPct * 100}% of fill; trail arms +${EXIT_CFG.trailArmPct * 100}%, exits on ${EXIT_CFG.trailGivebackPct * 100}pp-of-fill giveback from peak bid; force-exit ${hhmm(forceExitFor(dayKey(new Date())))} ET; no hard TP`);
     ensureFeed();
     // Restart safety / boot reconciliation (adversarial review #1/#2):
     // reserved or placed-unknown entries are un-reserved and reconciled

@@ -22,6 +22,7 @@
  */
 const fs = require('fs');
 const path = require('path');
+const { forceExitMinutesFor } = require('./market-hours');
 
 const DEFAULT_MAX_SUBS = 40;
 const DEFAULT_THROTTLE_MS = 1000;
@@ -232,7 +233,7 @@ class BidPathRecorder {
 
   /*
    * End-of-day sweep: unsubscribe recorders at/after 15:55 ET
-   * (force-exit 15:50 + 5 min tail) or on a later day. A contract
+   * (force-exit 15:50 + 5 min tail; 12:55 on early closes) or on a later day. A contract
    * shared with a live position is left subscribed (executor's close
    * path releases it once no recorder needs it — see executor).
    * etMinutesOf(date)->minutes, dayKeyOf(date)->'YYYY-MM-DD'.
@@ -242,7 +243,7 @@ class BidPathRecorder {
     const mins = etMinutesOf(now);
     for (const rec of this.records.values()) {
       if (rec.done) continue;
-      if (rec.day < today || (rec.day === today && mins >= 955)) {
+      if (rec.day < today || (rec.day === today && mins >= forceExitMinutesFor(today, 955))) {
         rec.done = true;
         if (rec.subscribed && this.feed && !this.isProtected(rec.occ)) {
           try { this.feed.unsubscribe(rec.occ); } catch (_) {}
