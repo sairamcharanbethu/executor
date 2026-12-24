@@ -39,7 +39,7 @@ recorded evidence.
 
 ```sh
 npm install
-node test-exit.js   # unit tests, no deps beyond dev
+npm test            # all tests; brokers are mocked, no install or keys needed
 node executor.js    # shadow unless env enables live (see .env.example)
 node tune-exits.js /path/to/data --sequencing
 ```
