@@ -59,6 +59,35 @@ rules go quiet and alert while the others keep running. The end-of-day
 sale needs no price at all. Simulated (shadow) trades still use the older
 -25% / +60% rules, not this plan.
 
+## When a trade loses its protection
+
+Stops live in this process, not at the broker. The messages below go to
+`DISCORD_ALERT_WEBHOOK_URL` so you can close the trade by hand. They
+mention `DISCORD_ALERT_USER_ID` if it is set, and repeat every 5 minutes.
+
+| What breaks | Who messages | How fast |
+|---|---|---|
+| IB disconnects, or its prices are delayed | executor | about 20-25 seconds |
+| Prices stop arriving for one contract | executor | about 60-65 seconds |
+| The executor crashes or hangs | `watchdog.js` | about 2 minutes |
+| The machine or its internet goes down | an outside monitor on `HEALTHCHECK_URL` | set there |
+
+The watchdog must run separately, on the same data folder and `.env`. In
+compose, with your own image name and data path:
+
+```yaml
+  executor-watchdog:
+    image: signal-executor
+    command: node watchdog.js
+    env_file: .env
+    volumes: ["./data:/app/data:ro"]
+    restart: unless-stopped
+```
+
+It needs the same network access as the executor, to reach Discord.
+The outside monitor gets a plain request once a minute with no trade
+details. Without one, a full outage sends nothing.
+
 ## Shadow research (never gates live trading)
 
 Every genuine in-window signal is recorded (`recorder.js`:
@@ -86,6 +115,7 @@ node test-exit.js   # unit tests, no deps beyond dev
 node test-live-gate.js   # live-entry gate, against a fake broker
 node test-entry-cutoff.js   # entry cutoff, broker and clock stubbed
 node test-exit-plan.js   # ETF and time-stop exits, brokers mocked
+node test-protection.js   # messages when a stop can't work, brokers mocked
 node test-dashboard.js   # dashboard page on mocked status
 node executor.js    # shadow unless env enables live (see .env.example)
 node tune-exits.js /path/to/data --sequencing

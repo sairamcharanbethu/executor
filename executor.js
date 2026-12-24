@@ -44,7 +44,7 @@ const { decideExit, trailGiveback, parseForceExitEt } = require('./exit-logic');
 const { forceExitMinutesFor } = require('./market-hours');
 const { decideUnderlyingExit, parseStopBp } = require('./underlying');
 const { IBFeed, contractFor } = require('./ibfeed');
-const { alert, alertsEnabled } = require('./alerts');
+const { alert, urgent, ping, contractName, alertsEnabled } = require('./alerts');
 const { HTML: DASHBOARD_HTML } = require('./dashboard');
 const { BidPathRecorder } = require('./recorder');
 const { logGamma } = require('./gamma');
@@ -481,7 +481,8 @@ async function pollShadowPositions() {
   } finally { shadowPolling = false; }
 }
 async function pollExitsImpl() {
-  try { fs.writeFileSync(HEARTBEAT_FILE, new Date().toISOString()); } catch (_) {}
+  try { fs.writeFileSync(HEARTBEAT_FILE, new Date().toISOString()); } catch (_) {} // read by watchdog.js
+  ping();
   if (recorder) { try { recorder.sweep(new Date(), etMinutes, dayKey); } catch (e) { log('warn', `recorder sweep: ${e.message}`); } }
   if (killSwitchOn() && !killAlerted) {
     killAlerted = true;
@@ -572,7 +573,8 @@ function ensureFeed() {
     if (type !== 1) {
       record({ event: 'ib_data_unhealthy', occ: key, reason: `marketDataType=${type} (not live)`, dataType: type });
       log('error', `IB DATA UNHEALTHY ${key}: marketDataType=${type}, exits will not trigger on this data`);
-      alert(`Executor IB DATA UNHEALTHY: ${key} marketDataType=${type} — stop/trail blind`, 'ib-unhealthy', 300000);
+      // An open trade gets its own message from checkProtection().
+      if (!state.open.some(p => p.occ === key && p.mode === 'live')) alert(`Executor WARNING: IB is sending delayed or frozen prices (${contractName(key)}). Stops won't work on new trades until live prices are back.`, 'ib-delayed', 300000);
     }
   });
   feed.on('ibError', (code, message, key) => {
@@ -584,7 +586,6 @@ function ensureFeed() {
     if (openLive.length) {
       record({ event: 'ib_data_unhealthy', reason: 'IB disconnected with open live positions', open: openLive.map(p => p.occ) });
       log('error', `IB DISCONNECTED with ${openLive.length} open live position(s) — stop/trail cannot trigger until reconnect`);
-      alert(`Executor IB DISCONNECTED with ${openLive.length} open position(s): ${openLive.map(p=>p.occ).join(', ')}`, 'ib-disconnected', 300000);
     }
   });
   feed.start();
@@ -805,7 +806,7 @@ async function manageExitOrder(pos, now) {
           alert(`Executor: adopted working exit order for ${pos.occ} after reconciliation — monitoring, no second sell`);
           return;
         }
-        alert(`Executor WARNING: exit order unknown and ${pos.occ} still held — check Wealthsimple manually`, 'exit-unknown-' + pos.occ, 300000);
+        urgent(`Executor WARNING: exit order unknown and ${pos.occ} still held — check Wealthsimple manually`, 'exit-unknown-' + pos.occ, 300000);
         return;
       }
       if (decision === 'close-gone') {
@@ -833,7 +834,7 @@ async function manageExitOrder(pos, now) {
       // in flight (claim -> holdings check -> place): watch silently.
       // Past grace with no resolution, alert for a manual check.
       if (ageMs >= 60000) {
-        alert(`Executor WARNING: exit order id unknown and ${pos.occ} reconciliation pending — check Wealthsimple manually`, 'exit-unknown-' + pos.occ, 300000);
+        urgent(`Executor WARNING: exit order id unknown and ${pos.occ} reconciliation pending — check Wealthsimple manually`, 'exit-unknown-' + pos.occ, 300000);
       }
       return;
     }
@@ -899,7 +900,7 @@ async function manageExitOrder(pos, now) {
   if (ageMs >= EXIT_REPLACE_SECONDS * 1000) {
     record({ event: 'live_exit_resting', occ: pos.occ, orderId: pos.exitOrderId, ageMs, status: st.status || null });
     log('warn', `market exit resting unfilled ${Math.round(ageMs / 1000)}s ${pos.occ} status ${st.status} — alerting, not replacing`);
-    alert(`Executor WARNING: MARKET exit resting unfilled ${Math.round(ageMs / 1000)}s ${pos.occ} (${pos.exitReason}) status ${st.status} — check Wealthsimple; no second sell placed`, 'exit-resting-' + pos.occ, 300000);
+    urgent(`Executor WARNING: MARKET exit resting unfilled ${Math.round(ageMs / 1000)}s ${pos.occ} (${pos.exitReason}) status ${st.status} — check Wealthsimple; no second sell placed`, 'exit-resting-' + pos.occ, 300000);
   }
 }
 
@@ -1022,6 +1023,32 @@ async function manageUnconfirmedEntry(pos, now) {
 }
 
 let lastUnhealthyRecord = 0;
+// Message the user when price-based exits can't sell this trade, so they
+// can close it by hand, and again when they can. Short gaps (a reconnect, or
+// the first seconds after a fill) are not reported.
+const BLIND_GRACE_MS = 20000;
+const blindTrades = new WeakMap(); // pos -> { since, told }
+function checkProtection(pos, unhealthy, noTicks) {
+  const b = blindTrades.get(pos);
+  if (!unhealthy) {
+    // Healthy again only once a new price has actually arrived.
+    if (b && pos.lastBidAt > b.since) {
+      blindTrades.delete(pos);
+      if (b.told) alert(`Executor: live prices are back for ${contractName(pos.occ)}. Its stop is working again.`);
+    }
+    return;
+  }
+  if (!b) blindTrades.set(pos, { since: Date.now(), told: false });
+  const cur = blindTrades.get(pos);
+  if (!noTicks && Date.now() - cur.since < BLIND_GRACE_MS) return;
+  cur.told = true;
+  const why = !feed.connected ? 'IB Gateway is disconnected'
+    : pos.dataType != null && pos.dataType !== 1 ? 'IB is sending delayed or frozen prices'
+    : 'no live prices are arriving';
+  const fill = pos.fillPrice != null ? pos.fillPrice : pos.entry;
+  const last = pos.lastBid != null && pos.lastBidAt ? ` Last bid $${pos.lastBid.toFixed(2)} at ${hhmm(etMinutes(new Date(pos.lastBidAt)))} ET.` : '';
+  urgent(`**${contractName(pos.occ)} has no working stop: ${why}.** Bought at $${fill.toFixed(2)}, stop $${(fill * (1 - EXIT_CFG.stopPct)).toFixed(2)}.${last} Close it in Wealthsimple if you don't want to wait. Otherwise only the timed sale at ${hhmm(forceExitFor(pos.day))} ET will sell it.`, 'blind-' + pos.occ, 300000);
+}
 const busyPositions = new Set();
 async function pollLivePosition(pos) {
   if (pos.reserved || busyPositions.has(pos.occ)) return; // per-position busy guard
@@ -1106,11 +1133,11 @@ async function pollLivePositionImpl(pos) {
   const unhealthy = pos.dataType !== 1
     || (!feed.connected && feed.status().disconnectedForMs > 30000)
     || noTicks;
+  checkProtection(pos, unhealthy, noTicks);
   if (unhealthy && Date.now() - lastUnhealthyRecord > 60000) {
     lastUnhealthyRecord = Date.now();
     record({ event: 'ib_data_unhealthy', occ: pos.occ, dataType: pos.dataType, ibConnected: feed.connected, disconnectedForMs: feed.status().disconnectedForMs, tickAgeMs, noTicks });
     log('error', `IB DATA UNHEALTHY ${pos.occ}: dataType=${pos.dataType} connected=${feed.connected} tickAgeMs=${tickAgeMs} — stop/trail blind, force-exit still armed`);
-    alert(`Executor IB DATA UNHEALTHY: ${pos.occ} dataType=${pos.dataType} connected=${feed.connected}${noTicks ? ' NO TICKS >60s' : ''} — stop/trail blind`, 'ib-unhealthy', 300000);
   }
 
   // Manual-exit detection: absent 3 checks (~15s apart), only after the
