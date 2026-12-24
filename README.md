@@ -1,0 +1,48 @@
+# SAM Signal Executor
+
+Receives Discord channel-monitor webhooks carrying SAM 0DTE option
+signals, parses and risk-checks them, and (only when explicitly
+enabled) places 1-contract entries via the SnapTrade Personal API,
+with live auto-exits driven by IB Gateway OPRA bid ticks.
+
+## Safety model
+
+- **Shadow by default.** Live entries require `LIVE_TRADING=1`,
+  SnapTrade credentials in env, and no `KILL` file in `DATA_DIR`.
+  The kill switch is re-checked before every entry.
+- Scope is allowlist-driven (`TICKERS`, default `SPY,IWM`); SPX is
+  hard-blocked in code. 1 contract per idea, no adds, max open cap,
+  duplicate-contract and stale-signal guards (`guards.js`).
+- Entries: limit at signal ask + `SLIPPAGE` (default $0.03).
+- Exits (market sells, on live OPRA bid only — stale/delayed/bad
+  data never triggers stop/trail): stop -25% from fill, trailing
+  take-profit arms at +30% and exits on 15pp giveback from peak,
+  force-exit 15:50 ET. Exit claims are single-fire; holdings are
+  re-checked before selling so a manual exit is never double-sold.
+- IB is read-only market data (`ibfeed.js`); orders never go
+  through IB.
+
+## Shadow research (never gates live trading)
+
+Every genuine in-window signal is recorded (`recorder.js`:
+bid/ask paths) and tagged for offline analysis: ZeroGEX gamma
+context (`gamma.js`) and session context — Asia-range-wide vs
+trailing 20-day median + London-direction-agree (`session.js`).
+`tune-exits.js` runs nightly over the recordings: exit-parameter
+grid, entry-price variants, scale-out variants, spread/time/
+ticker/gamma/session filters, daily-loss sequencing, and an
+underlying-level exit test (spot-stop 10/15/20/30bp + VWAP break).
+Nothing from shadow goes live without explicit approval after
+recorded evidence.
+
+## Run
+
+```sh
+npm install
+node test-exit.js   # unit tests, no deps beyond dev
+node executor.js    # shadow unless env enables live (see .env.example)
+node tune-exits.js /path/to/data --sequencing
+```
+
+Docker: `docker build -t signal-executor .` (see `Dockerfile`).
+Dashboard/health on `PORT` (default 8080): `/health`, `/status`.
